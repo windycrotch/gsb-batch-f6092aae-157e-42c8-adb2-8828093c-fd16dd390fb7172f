@@ -37,6 +37,22 @@ struct RetryPolicy: Sendable {
     minJitterThreshold: .seconds(2),
     maxServerRetryDelay: .seconds(10 * 60))
 
+  /// The retry budget for reattaching to a running execution.
+  ///
+  /// A reattachable execution is long-lived and each reconnect resumes after the last
+  /// confirmed response, so the policy is tuned for many cheap reconnects rather than a
+  /// few expensive ones: at most 8 reconnect attempts with sub-second backoff. This keeps
+  /// a query with a handful of transient disconnects well inside its end-to-end latency
+  /// budget and bounds the total number of reconnects that a stalled server can trigger.
+  static let reattachPolicy = RetryPolicy(
+    maxRetries: 8,
+    initialBackoff: .milliseconds(25),
+    maxBackoff: .milliseconds(400),
+    backoffMultiplier: 2.0,
+    jitter: .milliseconds(50),
+    minJitterThreshold: .seconds(1),
+    maxServerRetryDelay: .seconds(30))
+
   static func canRetry(_ error: Error) -> Bool {
     guard let error = error as? RPCError else {
       return false
