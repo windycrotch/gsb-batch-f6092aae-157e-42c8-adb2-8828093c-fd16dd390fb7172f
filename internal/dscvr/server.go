@@ -24,6 +24,11 @@ import (
 
 const defaultCallbackStoreTimeout = 10 * time.Second
 
+// defaultShutdownGrace bounds how long Shutdown waits for an in-flight
+// discovery to reach a terminal state before forcing it to fail. It matches
+// the HTTP server graceful period configured in cmd/cbom-lens.
+const defaultShutdownGrace = 5 * time.Second
+
 type SupervisorContract interface {
 	ConfigureJob(ctx context.Context, name string, cfg model.Scan)
 	JobConfiguration(ctx context.Context, name string) (model.Scan, error)
@@ -42,6 +47,15 @@ type Server struct {
 	mx          sync.Mutex
 	runningFlag bool
 	uuid        string
+
+	// slotDone is closed whenever the execution slot transitions from busy to
+	// free, so Shutdown can wait for the in-flight discovery without polling.
+	// A fresh channel is installed every time the slot is taken.
+	slotDone chan struct{}
+
+	// shutdownGrace bounds the Shutdown wait for an in-flight discovery; the
+	// zero value uses defaultShutdownGrace. Tests shrink it.
+	shutdownGrace time.Duration
 }
 
 func New(ctx context.Context, cfg model.Service, sv SupervisorContract, jobName string) (*Server, error) {
@@ -79,6 +93,16 @@ func New(ctx context.Context, cfg model.Service, sv SupervisorContract, jobName 
 		return nil, fmt.Errorf("failure initializing sqlite database: %w", err)
 	}
 
+	// Recovery: a discovery persisted as in progress can only belong to a
+	// previous process that died before recording its outcome. Mark it failed
+	// so it cannot permanently occupy the single execution slot. Rows that
+	// already reached a terminal state are never touched, hence a successful
+	// result can never be rewritten as failure.
+	if err := store.RecoverInterrupted(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("failure recovering interrupted discoveries: %w", err)
+	}
+
 	return &Server{
 		cfg:           cfg,
 		sv:            sv,
@@ -86,6 +110,7 @@ func New(ctx context.Context, cfg model.Service, sv SupervisorContract, jobName 
 		funcGroupCode: functionalGroupCode,
 		jobName:       jobName,
 		db:            db,
+		slotDone:      make(chan struct{}),
 	}, nil
 }
 
@@ -100,43 +125,170 @@ func (s *Server) startIf(ctx context.Context, dscvrUUID string) (bool, error) {
 		return false, nil
 	}
 
-	s.runningFlag = true
-	s.uuid = dscvrUUID
-
-	if err := store.Start(ctx, s.db, s.uuid); err != nil {
-		s.runningFlag = false
-		s.uuid = ""
+	// The in-memory flag is the single authority for the execution slot while
+	// the process runs; the persisted row makes the accepted discovery
+	// queryable immediately. The flag is only set after the row landed, so a
+	// store failure can never leave a busy slot with no persisted state.
+	if err := store.Start(ctx, s.db, dscvrUUID); err != nil {
 		return false, err
 	}
+
+	s.runningFlag = true
+	s.slotDone = make(chan struct{})
+	s.uuid = dscvrUUID
 
 	return true, nil
 }
 
+// UploadedCallback records the outcome of a discovery whose scan finished and
+// whose CBOM upload step has concluded: err == nil means success (resp carries
+// the repository upload response), otherwise failure with the error as reason.
+// Callbacks for unknown jobs are ignored, as are callbacks carrying a UUID the
+// server no longer owns (e.g. a late delivery after shutdown recovery).
 func (s *Server) UploadedCallback(err error, jobName, resp string) {
 	if jobName != s.jobName {
 		return
 	}
 
 	s.mx.Lock()
-	defer s.mx.Unlock()
+	uuid := s.uuid
+	ownsSlot := s.runningFlag && uuid != ""
+	s.mx.Unlock()
 
+	if !ownsSlot {
+		slog.Warn("ignoring upload callback: no discovery is owned by the server",
+			slog.String("job-name", jobName))
+		return
+	}
+
+	if err == nil {
+		s.finishDiscovery(uuid, func(ctx context.Context) error {
+			return store.FinishOK(ctx, s.db, uuid, resp)
+		})
+	} else {
+		s.finishDiscovery(uuid, func(ctx context.Context) error {
+			return store.FinishErr(ctx, s.db, uuid, err.Error())
+		})
+	}
+}
+
+// FailureCallback records that a discovery failed before an upload could be
+// attempted — typically the scan subprocess exited with an error or could not
+// be started. It is wired to the supervisor so a dead subprocess cannot leave
+// the execution slot occupied.
+func (s *Server) FailureCallback(reason error, jobName string) {
+	if jobName != s.jobName {
+		return
+	}
+
+	s.mx.Lock()
+	uuid := s.uuid
+	ownsSlot := s.runningFlag && uuid != ""
+	s.mx.Unlock()
+
+	if !ownsSlot {
+		slog.Warn("ignoring failure callback: no discovery is owned by the server",
+			slog.String("job-name", jobName))
+		return
+	}
+
+	message := "scan failed"
+	if reason != nil {
+		message = reason.Error()
+	}
+	s.finishDiscovery(uuid, func(ctx context.Context) error {
+		return store.FinishErr(ctx, s.db, uuid, message)
+	})
+}
+
+// finishDiscovery persists the terminal state of the discovery identified by
+// uuid and releases the execution slot exactly once. A failed persistence is
+// retried with a fresh, deadline-bound context: dropping the release would
+// wedge the slot, while the store's own guards ensure a terminal row is never
+// overwritten, so a successful result can never be rewritten.
+func (s *Server) finishDiscovery(uuid string, persist func(context.Context) error) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultCallbackStoreTimeout)
 	defer cancel()
 
-	if err == nil {
-		if err := store.FinishOK(ctx, s.db, s.uuid, resp); err != nil {
-			slog.Error("`store.FinishOK()` failed", slog.String("error", err.Error()))
-		}
-	} else {
-		if err := store.FinishErr(ctx, s.db, s.uuid, err.Error()); err != nil {
-			slog.Error("`store.FinishErr()` failed", slog.String("error", err.Error()))
+	if err := persist(ctx); err != nil {
+		slog.Error("persisting discovery terminal state failed; retrying once",
+			slog.String("uuid", uuid), slog.String("error", err.Error()))
+		retryCtx, retryCancel := context.WithTimeout(context.Background(), defaultCallbackStoreTimeout)
+		defer retryCancel()
+		if err := persist(retryCtx); err != nil {
+			slog.Error("retry persisting discovery terminal state failed",
+				slog.String("uuid", uuid), slog.String("error", err.Error()))
 		}
 	}
 
-	s.runningFlag = false
-	s.uuid = ""
+	s.mx.Lock()
+	if s.runningFlag && s.uuid == uuid {
+		s.runningFlag = false
+		s.uuid = ""
+		if s.slotDone != nil {
+			close(s.slotDone)
+		}
+	}
+	s.mx.Unlock()
 }
 
+// WithShutdownGrace overrides the shutdown grace period. It exists for
+// testing the forced-failure path without paying the full default wait;
+// production callers keep the 5s default.
+func (s *Server) WithShutdownGrace(d time.Duration) *Server {
+	s.shutdownGrace = d
+	return s
+}
+
+// Shutdown makes the discovery lifecycle converge on process exit. Any
+// discovery still in progress is given up to grace to finish and persist its
+// real outcome; if it does not, it is marked failed with an interruption
+// reason and the execution slot is released. After Shutdown returns, no row
+// can remain "in progress" and the underlying database is closed.
+func (s *Server) Shutdown(ctx context.Context) {
+	s.mx.Lock()
+	wait := s.slotDone
+	busy := s.runningFlag
+	uuid := s.uuid
+	gracePeriod := s.shutdownGrace
+	s.mx.Unlock()
+
+	if gracePeriod <= 0 {
+		gracePeriod = defaultShutdownGrace
+	}
+
+	if busy {
+		grace, graceCancel := context.WithTimeout(context.Background(), gracePeriod)
+		defer graceCancel()
+
+		select {
+		case <-wait:
+			slog.InfoContext(ctx, "in-flight discovery finished within the shutdown grace period.",
+				slog.String("uuid", uuid))
+		case <-grace.Done():
+			slog.WarnContext(ctx, "in-flight discovery did not finish within the shutdown grace period; marking it failed.",
+				slog.String("uuid", uuid))
+			s.failInterrupted(uuid)
+		}
+	}
+
+	if err := s.db.Close(); err != nil {
+		slog.ErrorContext(ctx, "Got error while closing *sql.DB.", slog.String("error", err.Error()))
+	}
+}
+
+// failInterrupted forces an in-progress discovery into the failed state. It is
+// used on shutdown once the grace period is exhausted. finishDiscovery's
+// ownership check makes concurrent delivery of the real outcome safe: whichever
+// transition commits first wins, and an already terminal row is never changed.
+func (s *Server) failInterrupted(uuid string) {
+	s.finishDiscovery(uuid, func(ctx context.Context) error {
+		return store.FinishErr(ctx, s.db, uuid, store.InterruptedFailureReason)
+	})
+}
+
+// Close releases the database handle. Prefer Shutdown, which also converges
+// any in-flight discovery before closing.
 func (s *Server) Close(ctx context.Context) {
 	if err := s.db.Close(); err != nil {
 		slog.ErrorContext(ctx, "Got error while closing *sql.DB.", slog.String("error", err.Error()))

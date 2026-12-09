@@ -7,9 +7,11 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/OmniTrustILM/cbom-lens/internal/dscvr"
@@ -193,6 +195,14 @@ func doRun(cmd *cobra.Command, args []string) error {
 
 	ctx := cmd.Context()
 
+	// Cancel on SIGINT/SIGTERM so graceful shutdown actually runs when the
+	// process is asked to stop. Without a signal-aware context the supervisor
+	// only stopped on its parent context, leaving no bounded shutdown path for
+	// a container orchestrated service.
+	var stop context.CancelFunc
+	ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	attrs := slog.Group("cbom-lens",
 		slog.String("cmd", "run"),
 		slog.Int("pid", os.Getpid()),
@@ -248,7 +258,9 @@ func doRun(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
-		bomUploader = bomUploader.WithUploadCallback(dscvrSrv.UploadedCallback)
+		bomUploader = bomUploader.
+			WithUploadCallback(dscvrSrv.UploadedCallback).
+			WithFailureCallback(dscvrSrv.FailureCallback)
 		uploaders = append(uploaders, bomUploader)
 
 		supervisor = supervisor.WithUploaders(ctx, uploaders...)
@@ -268,20 +280,28 @@ func doRun(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// The supervisor returns only after its own shutdown handling is done:
+	// an in-flight scan either completed within the grace period (its result
+	// was uploaded and its discovery finalized through the upload callback) or
+	// was reported failed through the failure callback.
 	retErr := <-errChan
 
 	if discoveryHttp != nil {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), defaultHttpServerGracefulPeriod)
-		defer shutdownCancel()
 
 		if err := discoveryHttp.Shutdown(shutdownCtx); err != nil {
 			slog.InfoContext(ctx, "Discovery server shutdown error.", slog.String("error", err.Error()))
 		} else {
 			slog.InfoContext(ctx, "Discovery server shutdown gracefully.")
 		}
+		shutdownCancel()
 	}
 	if dscvrSrv != nil {
-		dscvrSrv.Close(ctx)
+		// Final convergence point: if the discovery is still in progress
+		// (callback delivery raced the exit), give it the grace period to
+		// finish and persist, otherwise mark it failed. Either way the state
+		// is durable before the database handle is closed.
+		dscvrSrv.Shutdown(ctx)
 	}
 
 	return retErr

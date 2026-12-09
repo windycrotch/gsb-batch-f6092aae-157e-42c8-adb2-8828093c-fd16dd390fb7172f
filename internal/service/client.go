@@ -77,12 +77,19 @@ func specVersionFromPayload(raw []byte) string {
 
 type UploadCallbackFunc func(error, string, string)
 
+// FailureCallbackFunc is invoked when a scan run fails before an upload can be
+// attempted (subprocess start failure or non-zero exit). The arguments are the
+// failure reason and the job name, matching UploadCallbackFunc's job-name
+// convention so a single observer can own a job's whole lifecycle.
+type FailureCallbackFunc func(error, string)
+
 type BOMRepoUploader struct {
 	requestURL  string
 	contentType string
 	client      *http.Client
 
-	uploadCallback UploadCallbackFunc
+	uploadCallback  UploadCallbackFunc
+	failureCallback FailureCallbackFunc
 }
 
 func NewBOMRepoUploader(serverURL model.URL, version string) (*BOMRepoUploader, error) {
@@ -103,6 +110,22 @@ func NewBOMRepoUploader(serverURL model.URL, version string) (*BOMRepoUploader, 
 func (c *BOMRepoUploader) WithUploadCallback(fn UploadCallbackFunc) *BOMRepoUploader {
 	c.uploadCallback = fn
 	return c
+}
+
+// WithFailureCallback registers a callback invoked on scan failures, i.e.
+// outcomes that never reach Upload. It returns the uploader for chaining so
+// discovery-mode wiring can attach both lifecycle callbacks at construction.
+func (c *BOMRepoUploader) WithFailureCallback(fn FailureCallbackFunc) *BOMRepoUploader {
+	c.failureCallback = fn
+	return c
+}
+
+// NotifyFailure forwards a pre-upload scan failure to the registered callback.
+// It is a no-op when no failure callback is configured (manual/timer modes).
+func (c *BOMRepoUploader) NotifyFailure(err error, jobName string) {
+	if c.failureCallback != nil {
+		c.failureCallback(err, jobName)
+	}
 }
 
 func (c *BOMRepoUploader) Upload(ctx context.Context, jobName string, raw []byte) error {

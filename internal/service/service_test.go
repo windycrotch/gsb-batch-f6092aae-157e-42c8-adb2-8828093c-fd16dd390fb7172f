@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -42,6 +43,18 @@ func TestMain(m *testing.M) {
 	}
 	if testingCode {
 		os.Exit(0)
+	}
+
+	// Test-only subprocess protocol: exit with the requested code so lifecycle
+	// tests can build a real *os.ProcessState for success and failure without
+	// depending on platform-specific shell commands.
+	if raw := os.Getenv("_LENS_TEST_EXIT_CODE"); raw != "" {
+		code, err := strconv.Atoi(raw)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "invalid _LENS_TEST_EXIT_CODE %q: %v\n", raw, err)
+			os.Exit(127)
+		}
+		os.Exit(code)
 	}
 
 	goleak.VerifyTestMain(m)

@@ -16,6 +16,11 @@ import (
 	"github.com/OmniTrustILM/cbom-lens/internal/model"
 )
 
+// defaultShutdownGrace bounds how long the supervisor waits for an in-flight
+// scan to finish when its context is cancelled. It matches the discovery
+// server's own grace period and the HTTP server shutdown timeout.
+const defaultShutdownGrace = 5 * time.Second
+
 type Supervisor struct {
 	uploaders []model.Uploader
 	cfg       model.Service
@@ -25,7 +30,14 @@ type Supervisor struct {
 	jobsChan  chan isJob
 	jobsMx    sync.Mutex
 	jobs      map[string]*Job
-	wg        sync.WaitGroup
+	// activeJob names the job whose scan is currently running, so shutdown can
+	// distinguish "a scan is still in flight" from "the runner is idle". Empty
+	// when no scan runs. The single-runner model guarantees at most one owner.
+	activeJob string
+	// shutdownGrace bounds the wait for an in-flight scan on context
+	// cancellation; the zero value uses defaultShutdownGrace. Tests shrink it.
+	shutdownGrace time.Duration
+	wg            sync.WaitGroup
 }
 
 func NewSupervisor(ctx context.Context, cfg model.Config) (*Supervisor, error) {
@@ -63,6 +75,14 @@ func NewSupervisor(ctx context.Context, cfg model.Config) (*Supervisor, error) {
 func (s *Supervisor) WithUploaders(ctx context.Context, uploaders ...model.Uploader) *Supervisor {
 	s.closeUploaders(ctx)
 	s.uploaders = uploaders
+	return s
+}
+
+// WithShutdownGrace overrides the shutdown grace period. It exists for
+// testing the shutdown path without paying the full default wait; production
+// callers keep the 5s default.
+func (s *Supervisor) WithShutdownGrace(d time.Duration) *Supervisor {
+	s.shutdownGrace = d
 	return s
 }
 
@@ -143,6 +163,33 @@ func (s *Supervisor) Do(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			// Shutting down. A scan still in flight gets the full shutdown
+			// grace period to finish: its result is processed below before the
+			// loop exits. Only when the runner remains busy after the grace
+			// period do we report a failure, so no discovery stays stuck in an
+			// in-progress state.
+			if s.activeJob == "" {
+				return nil
+			}
+			jobName := s.activeJob
+			slog.InfoContext(ctx, "shutdown requested while a scan is in flight; waiting for it to finish")
+			gracePeriod := s.shutdownGrace
+			if gracePeriod <= 0 {
+				gracePeriod = defaultShutdownGrace
+			}
+			grace, graceCancel := context.WithTimeout(context.Background(), gracePeriod)
+			select {
+			case result := <-s.results:
+				graceCancel()
+				// Use a live context: the parent ctx is already canceled and
+				// would abort the upload before it can persist the outcome.
+				s.handleResult(context.Background(), result)
+			case <-grace.Done():
+				graceCancel()
+				slog.WarnContext(ctx, "in-flight scan did not finish within the shutdown grace period",
+					slog.String("job-name", jobName))
+				s.notifyFailure(fmt.Errorf("scan interrupted: cbom-lens is shutting down"), jobName)
+			}
 			return nil
 		case x, ok := <-s.jobsChan:
 			if !ok {
@@ -172,29 +219,75 @@ func (s *Supervisor) Do(ctx context.Context) error {
 				continue
 			}
 		case result := <-s.results:
-			var reason string
-			switch {
-			case result.Err != nil:
-				reason = "err: " + result.Err.Error()
-			case result.State == nil:
-				reason = "state is nil"
-			case result.State.ExitCode() != 0:
-				reason = "exit code " + strconv.Itoa(result.State.ExitCode())
-			}
-			if reason != "" {
-				slog.ErrorContext(ctx, "scan have failed", "reason", reason, "result", result)
-				continue
-			}
-
-			slog.DebugContext(ctx, "scan succeeded: uploading", slog.String("job-name", result.JobName))
-			err := s.upload(ctx, result.JobName, result.Stdout)
+			// Manual mode keeps its original oneshot semantics: a failed scan
+			// is logged and the loop continues, a successful scan is uploaded
+			// once and its error is returned. Long-lived modes route every
+			// outcome through handleResult, which also delivers failure
+			// callbacks so the discovery slot is always released.
 			if s.cfg.Mode == model.ServiceModeManual {
-				return err
+				if reason := resultLabel(result); reason != "" {
+					slog.ErrorContext(ctx, "scan have failed", "reason", reason, "result", result)
+					continue
+				}
+				slog.DebugContext(ctx, "scan succeeded: uploading", slog.String("job-name", result.JobName))
+				return s.upload(ctx, result.JobName, result.Stdout)
 			}
-			if err != nil {
-				slog.ErrorContext(ctx, "upload failed", "error", err)
-				continue
-			}
+			s.handleResult(ctx, result)
+		}
+	}
+}
+
+// handleResult processes one scan outcome: clears the active-job marker,
+// reports pre-upload failures through the failure callbacks, and otherwise
+// runs the configured uploaders. Errors in non-manual modes are logged only.
+func (s *Supervisor) handleResult(ctx context.Context, result Result) {
+	s.jobsMx.Lock()
+	if s.activeJob == result.JobName {
+		s.activeJob = ""
+	}
+	s.jobsMx.Unlock()
+
+	if reason := resultLabel(result); reason != "" {
+		slog.ErrorContext(ctx, "scan have failed", "reason", reason, "result", result)
+		s.notifyFailure(fmt.Errorf("%s", reason), result.JobName)
+		return
+	}
+
+	slog.DebugContext(ctx, "scan succeeded: uploading", slog.String("job-name", result.JobName))
+	if err := s.upload(ctx, result.JobName, result.Stdout); err != nil {
+		slog.ErrorContext(ctx, "upload failed", "error", err)
+	}
+}
+
+// resultLabel returns a human-readable failure reason for a scan result, or
+// the empty string when the scan succeeded.
+func resultLabel(result Result) string {
+	switch {
+	case result.Err != nil:
+		return "err: " + result.Err.Error()
+	case result.State == nil:
+		return "state is nil"
+	case result.State.ExitCode() != 0:
+		return "exit code " + strconv.Itoa(result.State.ExitCode())
+	default:
+		return ""
+	}
+}
+
+// FailureNotifier is implemented by uploaders that need to learn about scan
+// failures which never reach Upload (subprocess start failure, non-zero exit,
+// shutdown interruption). The discovery BOM uploader implements it so a dead
+// scan can still mark its discovery failed and release the execution slot.
+type FailureNotifier interface {
+	NotifyFailure(err error, jobName string)
+}
+
+// notifyFailure forwards a pre-upload scan failure to every uploader that
+// supports failure callbacks. Upload-only uploaders silently ignore it.
+func (s *Supervisor) notifyFailure(err error, jobName string) {
+	for _, u := range s.uploaders {
+		if fc, ok := u.(FailureNotifier); ok {
+			fc.NotifyFailure(err, jobName)
 		}
 	}
 }
@@ -272,6 +365,7 @@ func (s *Supervisor) callStart(ctx context.Context, name string) error {
 		slog.DebugContext(ctx, "triggering all jobs")
 		for jobName, job := range s.jobs {
 			slog.DebugContext(ctx, "starting a job", "job_name", jobName)
+			s.activeJob = jobName
 			job.Start()
 		}
 		return nil
@@ -281,6 +375,7 @@ func (s *Supervisor) callStart(ctx context.Context, name string) error {
 		slog.WarnContext(ctx, "cannot start job: not known", "job_name", name)
 	} else {
 		slog.DebugContext(ctx, "starting a job", "job_name", name)
+		s.activeJob = name
 		job.Start()
 	}
 

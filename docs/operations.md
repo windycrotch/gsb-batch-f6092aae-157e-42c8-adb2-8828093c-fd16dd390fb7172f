@@ -120,7 +120,40 @@ Operational tips:
 
 ---
 
-## 5. Deployment scenarios
+## 5. Discovery lifecycle, restart recovery, and shutdown
+
+In `discovery` mode at most one discovery can run at a time. Each discovery's
+state is persisted in the SQLite state file (`service.server.state_file`) and
+is always in exactly one of three states: `inProgress`, `completed`, or
+`failed`.
+
+- **Accepted** – the discover endpoint persists the discovery as in progress
+  and takes the single execution slot. Concurrent triggers do not queue: the
+  first request starts the scan, every other request is rejected immediately
+  with a "previous discovery still in progress" error.
+- **Completed** – the scan succeeded and the CBOM was uploaded; the repository
+  upload credential and the resolvable repository URI are stored with the
+  discovery and returned by the status query.
+- **Failed** – either the scan subprocess failed or the upload failed. The
+  failure reason is stored and returned by the status query, and the execution
+  slot is released so the next trigger is accepted.
+
+**Restart recovery.** A discovery still recorded as in progress when the
+process starts can only belong to a previous process that exited before
+recording its outcome. On startup CBOM-Lens marks every such discovery failed
+with an interruption reason and frees the execution slot. Discoveries that
+already reached a terminal state are never modified — a completed result can
+never be rewritten as failed.
+
+**Shutdown.** On `SIGINT`/`SIGTERM` CBOM-Lens stops accepting new requests and
+gives an in-flight discovery a 5-second grace period to finish and persist its
+real outcome. If it does not finish in time, the discovery is marked failed
+with the same interruption reason, the slot is released, and its state is
+flushed before the process exits. No discovery can remain stuck in progress.
+
+---
+
+## 6. Deployment scenarios
 
 Common deployment patterns:
 
@@ -131,18 +164,19 @@ Common deployment patterns:
 
 ---
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 - **No CBOM output** – ensure `filesystem.enabled`, `containers.enabled`, or `ports.enabled` are set correctly and the target paths/engines are reachable.
 - **Permission errors** – run CBOM-Lens with sufficient privileges to read files, talk to container engines, or perform network scans.
 - **nmap not found** – install nmap and ensure it is on `PATH`, or set `ports.binary` to an absolute path (see [Configuration reference](config.md)).
-- **Repository upload failures** – verify `service.repository.base_url`, network connectivity, and repository logs.
+- **Repository upload failures** – verify `service.repository.base_url`, network connectivity, and repository logs. The discovery is recorded as failed with the upload error as its reason, and the next discovery trigger is accepted.
+- **Discovery stuck after a crash** – restart CBOM-Lens: startup recovery marks the interrupted discovery failed and releases the execution slot automatically; no manual state-file edit is needed.
 
 If issues persist, increase verbosity (`service.verbose: true`) and inspect logs for detailed error messages.
 
 ---
 
-## 7. Next steps
+## 8. Next steps
 
 - Learn about scan modes and schedules: see [Scanning modes & scheduling](scanning-modes.md).
 - Configure repository and ILM integration: see [ILM & CBOM-Repository integration](integration-ilm.md).

@@ -1015,6 +1015,7 @@ func createTestServer(t *testing.T, running bool, uuid string) *Server {
 		db:            db,
 		runningFlag:   running,
 		uuid:          uuid,
+		slotDone:      make(chan struct{}),
 	}
 
 	return s

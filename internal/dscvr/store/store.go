@@ -16,6 +16,11 @@ var (
 	ErrAlreadyFinished = errors.New("already finished")
 )
 
+// InterruptedFailureReason is stored on discoveries that were left in progress
+// when the previous cbom-lens process died (restart recovery) or when this
+// process shuts down before a discovery reached a terminal state.
+const InterruptedFailureReason = "discovery interrupted: the cbom-lens process exited before the scan finished"
+
 type Discovery struct {
 	UUID          string
 	InProgress    bool
@@ -53,6 +58,22 @@ func (d DiscoveryRow) String() string {
 func InitDB(ctx context.Context, dbPath string) (*sql.DB, error) {
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
+		return nil, err
+	}
+
+	// The state store has a single logical writer (the discovery server) and
+	// only tiny, short transactions. Pinning the pool to one connection makes
+	// every access inherently serialized: SQLITE_BUSY can never occur and the
+	// per-connection PRAGMAs below are guaranteed to apply to all statements.
+	db.SetMaxOpenConns(1)
+
+	// busy_timeout is a belt-and-braces guard if the single-connection
+	// invariant is ever loosened; WAL keeps a brief write transaction from
+	// blocking readers on additional tooling connections to the same file.
+	if _, err = db.ExecContext(ctx, `PRAGMA busy_timeout = 5000`); err != nil {
+		return nil, err
+	}
+	if _, err = db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
 		return nil, err
 	}
 
@@ -153,6 +174,72 @@ func Get(ctx context.Context, db *sql.DB, uuid string) (DiscoveryRow, error) {
 		return nil
 	})
 	return discoveryRow, txErr
+}
+
+// RecoverInterrupted marks every discovery still flagged as in progress as
+// failed. It must run once at process startup, before the HTTP server accepts
+// requests: a row left in progress can only belong to a previous process that
+// died before recording its outcome, so leaving it untouched would occupy the
+// single execution slot forever. Discoveries already in a terminal state are
+// never modified — a previously successful result can never be rewritten.
+func RecoverInterrupted(ctx context.Context, db *sql.DB) error {
+	return Tx(ctx, db, func(ctx context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx,
+			`UPDATE discoveries
+			 SET in_progress = false,
+			     success = false,
+			     failure_reason = ?
+			 WHERE in_progress = true;`,
+			InterruptedFailureReason,
+		)
+		if err != nil {
+			return fmt.Errorf("recovering interrupted discoveries failed: %w", err)
+		}
+		return nil
+	})
+}
+
+// GetInProgress returns the discovery still flagged as in progress, if any.
+// The discovery protocol allows at most one active discovery, so at most one
+// such row may exist; ErrNotFound is returned when the execution slot is free.
+func GetInProgress(ctx context.Context, db *sql.DB) (DiscoveryRow, error) {
+	var rows []DiscoveryRow
+	txErr := Tx(ctx, db, func(ctx context.Context, tx *sql.Tx) error {
+		result, err := tx.QueryContext(ctx,
+			`SELECT * FROM discoveries WHERE in_progress = true;`,
+		)
+		if err != nil {
+			return fmt.Errorf("executing sql query failed: %w", err)
+		}
+		defer func() { _ = result.Close() }()
+
+		for result.Next() {
+			var row DiscoveryRow
+			if err := result.Scan(
+				&row.ID,
+				&row.UUID,
+				&row.InProgress,
+				&row.Success,
+				&row.UploadKey,
+				&row.FailureReason,
+			); err != nil {
+				return fmt.Errorf("scanning discovery row failed: %w", err)
+			}
+			rows = append(rows, row)
+		}
+		return result.Err()
+	})
+	if txErr != nil {
+		return DiscoveryRow{}, txErr
+	}
+	switch len(rows) {
+	case 0:
+		return DiscoveryRow{}, ErrNotFound
+	case 1:
+		return rows[0], nil
+	default:
+		return DiscoveryRow{}, fmt.Errorf("data invariant violated: %d discoveries are in progress, at most one is allowed", len(rows))
+	}
 }
 
 // FinishOK on success stores information that discovery, identified by 'uuid', has finished
