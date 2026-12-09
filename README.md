@@ -135,7 +135,9 @@ spec:
 
 Content Types based rollup allows to fetch data from multiple lists or document libraries based on the Content Type configuration.
 
-All items based on the parent content type are fetched from all lists and subwebs below the context site URL.
+All items whose content type id starts with the parent content type id are fetched from all lists and subwebs below the context site URL (the match is a prefix match, so derived content types are included too).
+
+The rollup is atomic per table: every reachable sub site is visited exactly once, every page of a matching list is read, results are de-duplicated, and nothing is written until the whole rollup has succeeded. A cancelled or failed run therefore produces no partial batch, and re-running converges on the same result set.
 
 ```yaml
 # sharepoint.yml
@@ -155,6 +157,14 @@ spec:
       # Optional, an alias for the table name
       # the name of the alias is prefixed with `rollup_`
       alias: "task"
+```
+
+A local, reproducible sample runs against an in-process fake SharePoint endpoint (3-level site hierarchy, a 10,000-item paged list, failure and cancellation injection):
+
+```bash
+go test ./resources/services/ct/... -run TestRollup -count=5
+go test ./resources/services/ct/... -run TestRollupBudget -count=3 -v
+go test ./resources/services/ct/... -run TestRollupCancel -count=5 -race
 ```
 
 #### User Information List

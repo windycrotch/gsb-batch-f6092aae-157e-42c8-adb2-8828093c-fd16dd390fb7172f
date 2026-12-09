@@ -143,7 +143,14 @@ spec:
 
 Content Types based rollup allows to fetch data from multiple lists or document libraries based on the Content Type configuration.
 
-All items based on the parent content type are fetched from all lists and subwebs below the context site URL.
+All items whose `ContentTypeId` starts with the configured base Content Type ID are fetched from all lists and subwebs below the context site URL. Because the match is a prefix match, items of a Content Type derived from the base Content Type are included as well.
+
+The rollup behaves as a single atomic sync per destination table:
+
+- The context site and every sub site reachable from it are visited exactly once, in a stable order.
+- Every page of a matching list is read; an item appears exactly once across all pages.
+- Reading is collected and de-duplicated before anything is written, so a cancelled or failed run does not emit a partial batch. Re-running after a cancellation starts from scratch and yields the same result set.
+- A failure while reading a site or a list is reported with that site and list, rather than being treated as a successful partial sync.
 
 ```yaml
 # sharepoint.yml
@@ -164,6 +171,23 @@ spec:
       # the name of the alias is prefixed with `rollup_`
       alias: "task"
 ```
+
+#### Local, reproducible sample
+
+The content type rollup has a self-contained local sample that runs against an in-process fake SharePoint REST endpoint, so site coverage, pagination completeness, cancellation recovery and the performance budget can all be re-verified without a tenant:
+
+```bash
+# Site coverage, full pagination, prefix matching and repeat stability
+go test ./resources/services/ct/... -run TestRollup -count=5
+
+# P95 latency budget on a 40-site / 10k-item list sample (<= 8s)
+go test ./resources/services/ct/... -run TestRollupBudget -count=3 -v
+
+# Cancellation stops paging within 500ms; re-run is consistent
+go test ./resources/services/ct/... -run TestRollupCancel -count=5 -race
+```
+
+The sample builds a 3-level hierarchy (a root plus 3, 9 and 27 sub sites), a 10,000-item list served in server-driven pages, matching and non-matching lists, and injectable site / list failures. See `resources/services/ct/rollup_sample_test.go` for the full description.
 
 ### Config: Managed Metadata
 

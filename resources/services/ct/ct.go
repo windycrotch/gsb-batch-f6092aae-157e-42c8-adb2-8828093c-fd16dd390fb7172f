@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/apache/arrow/go/v14/arrow"
@@ -51,9 +52,18 @@ func (c *ContentTypesRollup) GetDestTable(ctID string, spec Spec) (*schema.Table
 		Description: ctInfo.Description,
 	}
 
-	// ToDo: Rearchitect table construction logic
+	// Column names and order are derived solely from the configured `select`
+	// order and the content type metadata. A name that already exists is skipped
+	// so a duplicate mapping can never produce an unstable column set.
+	seenColumns := make(map[string]struct{}, len(spec.Select))
 	for _, prop := range spec.Select {
 		col := c.getDestCol(prop, tableName, ctInfo, spec)
+		if _, ok := seenColumns[col.Name]; ok {
+			c.logger.Warn().Str("table", table.Name).Str("column", col.Name).Str("prop", prop).
+				Msg("duplicate column skipped, keeping the first occurrence")
+			continue
+		}
+		seenColumns[col.Name] = struct{}{}
 		table.Columns = append(table.Columns, col)
 	}
 
@@ -64,15 +74,24 @@ func (c *ContentTypesRollup) GetDestTable(ctID string, spec Spec) (*schema.Table
 
 func (c *ContentTypesRollup) getDestCol(prop string, tableName string, ctInfo *contentTypeInfo, spec Spec) schema.Column {
 	var field *api.FieldInfo
+	// Select the matching field deterministically: if several entries share the
+	// entity property name, the one with the lowest field id wins. The metadata
+	// is copied before it is mutated so building the same table twice cannot
+	// change the column alias of a later build.
 	for _, fieldData := range ctInfo.Fields {
+		if fieldData == nil {
+			continue
+		}
 		propName := fieldData.EntityPropertyName
 		lookups := []string{"Lookup", "User", "LookupMulti", "UserMulti"}
 		if funk.Contains(lookups, fieldData.TypeAsString) {
 			propName += "Id"
 		}
-		if propName == prop {
+		if propName != prop {
+			continue
+		}
+		if field == nil || fieldData.ID < field.ID {
 			field = fieldData
-			break
 		}
 	}
 
@@ -101,8 +120,10 @@ func (c *ContentTypesRollup) getDestCol(prop string, tableName string, ctInfo *c
 		}
 	}
 
-	field.InternalName = fieldAlias
-	col := c.columnFromField(field, tableName)
+	// Work on a copy so repeated builds of the same table stay independent.
+	fieldCopy := *field
+	fieldCopy.InternalName = fieldAlias
+	col := c.columnFromField(&fieldCopy, tableName)
 	col.Description = prop
 	col.Resolver = valueResolver
 
@@ -141,6 +162,17 @@ func (c *ContentTypesRollup) getContentTypeInfo(ctID string) (*contentTypeInfo, 
 	if len(info) == 0 {
 		return nil, fmt.Errorf("content type not found: %s", ctID)
 	}
+
+	// Sort fields by id so duplicate property matches resolve identically on
+	// every build, independent of the server's response ordering.
+	fields := info[0].Fields
+	sort.SliceStable(fields, func(i, j int) bool {
+		if fields[i] == nil || fields[j] == nil {
+			return fields[j] == nil && fields[i] != nil
+		}
+		return fields[i].ID < fields[j].ID
+	})
+	info[0].Fields = fields
 
 	return info[0], nil
 }
