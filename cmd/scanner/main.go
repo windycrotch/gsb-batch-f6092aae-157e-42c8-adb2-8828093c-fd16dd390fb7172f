@@ -35,8 +35,11 @@ func main() {
 		logger.Log.Fatal("Failed to initialize database data:", err)
 	}
 
-	// Register observers AFTER DB init but BEFORE logic starts and reload managers
-	managers.Init()
+	// Chat IDs are the only manager still consumed by the scanner process;
+	// filtering/mode/log rules now live in the scanner's atomic rule store.
+	if err := managers.Chats.Reload(); err != nil {
+		logger.Log.Fatal("Failed to load chat IDs:", err)
+	}
 
 	// Initialize Telegram client
 	telegram.Init()
@@ -55,12 +58,15 @@ func main() {
 	cli := docker.NewClient()
 	manager := scanner.NewLogScanManager(ctx, cli)
 	// Start scanning container logs in the background
-	go manager.StartAll()
+	if err := manager.StartAll(); err != nil {
+		logger.Log.Fatal("Failed to start log scanners:", err)
+	}
 
 	// Wait until shutdown signal is received
 	<-ctx.Done()
 
-	// Trigger shutdown
+	// Graceful shutdown: stop accepting new logs, drain in-flight decisions
+	// (bounded to 5s) and never notify for stopped containers.
 	manager.StopAll()
 
 	// Log and notify that Rattle is shutting down

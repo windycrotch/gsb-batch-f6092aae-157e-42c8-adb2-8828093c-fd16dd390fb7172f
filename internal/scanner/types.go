@@ -8,7 +8,7 @@ import (
 	"github.com/ilyxenc/rattle/internal/docker"
 )
 
-// OnLogFunc is the type for a log line analyzer callback
+// OnLogFunc is the type for a log line analyzer callback.
 type OnLogFunc func(container docker.ContainerInfo, line string)
 
 // LogScanner streams logs from a specific Docker container

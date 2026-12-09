@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/docker/docker/api/types/container"
@@ -11,32 +12,95 @@ import (
 	"github.com/docker/docker/api/types/filters"
 	"github.com/docker/docker/client"
 	"github.com/ilyxenc/rattle/internal/docker"
-	"github.com/ilyxenc/rattle/internal/loganalyzer"
-	"github.com/ilyxenc/rattle/internal/logger"
+	"github.com/ilyxenc/rattle/internal/rules"
 	"github.com/ilyxenc/rattle/internal/telegram"
 )
 
-// LogScanManager manages log scanners for all running containers
+// rulePollInterval is how often the scanner re-checks the database for rule
+// changes. Combined with the in-process trigger, effective propagation latency
+// stays within a few seconds without requiring a process restart.
+const rulePollInterval = 2 * time.Second
+
+// LogScanManager manages log scanners for all running containers and owns the
+// atomic rule snapshot plus the shared decision engine.
 type LogScanManager struct {
 	Ctx      context.Context        // Shared context for cancellation
 	Client   *client.Client         // Docker client
 	Scanners map[string]*LogScanner // Map of active scanners by container ID
 	Mu       sync.Mutex             // Mutex to protect Scanners map
 	wg       sync.WaitGroup         // Tracks active scanner goroutines
+
+	// Store publishes immutable rule snapshots; Engine performs every log
+	// decision against the current snapshot.
+	Store   *rules.Store
+	engine  *Engine
+	stopped atomic.Bool
+
+	// reconciling serialises reconciliation: a burst of publishes collapses to
+	// at most one running reconcile plus one pending run that re-reads the
+	// latest snapshot, rather than piling up Docker API calls.
+	reconciling    atomic.Bool
+	reconcileAgain atomic.Bool
 }
 
-// NewLogScanManager creates a new LogScanManager instance
+// NewLogScanManager creates a new LogScanManager instance, wiring the rule
+// store (polled + manually triggerable) and the decision engine.
 func NewLogScanManager(ctx context.Context, cli *client.Client) *LogScanManager {
-	return &LogScanManager{
+	store := rules.NewStore(newDBRuleLoader())
+	engine := NewEngine(store)
+
+	m := &LogScanManager{
 		Client:   cli,
 		Ctx:      ctx,
 		Scanners: make(map[string]*LogScanner),
+		Store:    store,
+		engine:   engine,
+	}
+
+	return m
+}
+
+// scheduleReconcile ensures a reconcile runs against the newest snapshot. If
+// none is running it starts one; otherwise it sets a flag so the running loop
+// performs one more pass after it finishes. This bounds goroutine growth even
+// under hundreds of rapid rule changes.
+func (m *LogScanManager) scheduleReconcile() {
+	if m.engine.IsShuttingDown() {
+		return
+	}
+	m.reconcileAgain.Store(true)
+	if m.reconciling.CompareAndSwap(false, true) {
+		go m.runReconcileLoop()
 	}
 }
 
-// StartAll starts log scanners for all currently running containers.
-// Also starts a background goroutine to watch container lifecycle events
+// runReconcileLoop keeps reconciling while work is requested, then releases the
+// reconciling flag.
+func (m *LogScanManager) runReconcileLoop() {
+	defer m.reconciling.Store(false)
+	for m.reconcileAgain.CompareAndSwap(true, false) {
+		if m.engine.IsShuttingDown() {
+			return
+		}
+		m.reconcile()
+	}
+}
+
+// Engine exposes the decision engine, mainly for observability/tests.
+func (m *LogScanManager) Engine() *Engine { return m.engine }
+
+// StartAll loads the initial rules, starts log scanners for every running
+// container that passes the current snapshot, and launches the rule watcher and
+// container event watcher.
 func (m *LogScanManager) StartAll() error {
+	// Initial load must succeed before scanning starts. A failure keeps the
+	// store empty (readers fail open) but does not abort the process; the
+	// background loop retries.
+	if err := m.Store.Reload(); err != nil {
+		warn("initial rule load failed; retrying in background",
+			"error", err)
+	}
+
 	containers, err := m.Client.ContainerList(m.Ctx, container.ListOptions{
 		All: false, // Only running containers
 	})
@@ -48,7 +112,7 @@ func (m *LogScanManager) StartAll() error {
 	active := make([]docker.ContainerInfo, 0, len(containers))
 	for _, c := range containers {
 		ci := docker.NewContainerInfo(c)
-		if shouldIgnoreContainer(ci) {
+		if m.shouldIgnore(ci) {
 			continue
 		}
 		m.startScanner(c, true)
@@ -60,13 +124,34 @@ func (m *LogScanManager) StartAll() error {
 		Containers: active,
 	})
 
+	// Only reconcile on rules published *after* the initial snapshot, so the
+	// containers started above are not double-started/re-notified. The hook is
+	// coalesced and asynchronous so Docker API calls never block the reload
+	// loop or the per-log decision path.
+	m.Store.SetPublishedHook(func(*rules.Snapshot) {
+		m.scheduleReconcile()
+	})
+	go m.Store.Start(rulePollInterval)
+
 	go m.watchContainerEvents()
 
 	return nil
 }
 
-// StopAll stops all active scanners and waits for them to finish
+// StopAll performs graceful shutdown within the drain timeout:
+//  1. stop accepting new log lines and suppress all further notifications,
+//  2. cancel every scanner so reads terminate,
+//  3. wait for in-flight decisions to finish (bounded by the drain timeout).
 func (m *LogScanManager) StopAll() {
+	if !m.stopped.CompareAndSwap(false, true) {
+		return
+	}
+
+	// 1. Gate the decision path first: no new log is accepted, no alert goes
+	// out for a stopped container.
+	m.engine.BeginShutdown()
+
+	// 2. Cancel scanner streams.
 	m.Mu.Lock()
 	for _, s := range m.Scanners {
 		if s.Cancel != nil {
@@ -75,7 +160,26 @@ func (m *LogScanManager) StopAll() {
 	}
 	m.Mu.Unlock()
 
-	m.wg.Wait() // Wait for all scanner goroutines to complete
+	// 3. Stop rule polling and wait for scanner goroutines + in-flight work,
+	// bounded by the engine's drain timeout (5s).
+	m.Store.Stop()
+
+	drained := m.engine.Drain()
+
+	scannerDone := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(scannerDone)
+	}()
+	select {
+	case <-scannerDone:
+	case <-time.After(m.engine.drainTimeout):
+		warn("scanner goroutines did not stop within drain timeout")
+	}
+
+	if !drained {
+		warn("shutdown completed before all in-flight decisions drained")
+	}
 }
 
 // startScanner creates and starts a log scanner for the given container.
@@ -98,7 +202,7 @@ func (m *LogScanManager) startScanner(c container.Summary, suppressNotify bool) 
 	s := &LogScanner{
 		Client:         m.Client,
 		Container:      info,
-		OnLog:          loganalyzer.AnalyzeLogLine,
+		OnLog:          m.engine.Process,
 		Since:          time.Now(),
 		ReconnectDelay: 5 * time.Second,
 		MaxRetry:       0,
@@ -114,7 +218,7 @@ func (m *LogScanManager) startScanner(c container.Summary, suppressNotify bool) 
 			Container: info,
 		})
 	}
-	logger.Log.Infof("Started scanner for container %s", info.Name)
+	infof("Started scanner for container %s", info.Name)
 
 	m.wg.Add(1) // Register a new scanner goroutine in the WaitGroup
 	go func() {
@@ -124,11 +228,13 @@ func (m *LogScanManager) startScanner(c container.Summary, suppressNotify bool) 
 		err := s.Start(ctx)
 
 		if err != nil {
-			telegram.Notify(telegram.Notification{
-				Type:      telegram.NotificationContainerStopWithError,
-				Container: info,
-			})
-			logger.Log.Warnw("Scanner stopped", "container", info.Name, "error", err)
+			if !m.engine.IsShuttingDown() {
+				telegram.Notify(telegram.Notification{
+					Type:      telegram.NotificationContainerStopWithError,
+					Container: info,
+				})
+			}
+			warn("Scanner stopped", "container", info.Name, "error", err)
 		}
 
 		// Remove scanner from the registry
@@ -137,7 +243,7 @@ func (m *LogScanManager) startScanner(c container.Summary, suppressNotify bool) 
 		m.Mu.Unlock()
 
 		// Skip notification if container stopped due to app shutdown
-		if errors.Is(ctx.Err(), context.Canceled) {
+		if errors.Is(ctx.Err(), context.Canceled) || m.engine.IsShuttingDown() {
 			return
 		}
 
@@ -146,8 +252,73 @@ func (m *LogScanManager) startScanner(c container.Summary, suppressNotify bool) 
 			Type:      telegram.NotificationContainerStop,
 			Container: info,
 		})
-		logger.Log.Infof("Scanner removed for container %s", info.Name)
+		infof("Scanner removed for container %s", info.Name)
 	}()
+}
+
+// shouldIgnore evaluates a container against the current rule snapshot.
+func (m *LogScanManager) shouldIgnore(ci docker.ContainerInfo) bool {
+	snap := m.Store.Current()
+	if snap == nil {
+		return false // fail open before the first successful load
+	}
+	return shouldIgnoreWithSnapshot(snap, ci)
+}
+
+// reconcile starts scanners for newly admitted containers and stops scanners
+// whose containers are now excluded, based on the freshly published snapshot.
+// It runs after every successful reload so filter changes take effect without
+// touching the decision hot path.
+func (m *LogScanManager) reconcile() {
+	if m.engine.IsShuttingDown() {
+		return
+	}
+
+	snap := m.Store.Current()
+	if snap == nil {
+		return
+	}
+
+	// Stop scanners that the new snapshot excludes.
+	m.Mu.Lock()
+	var toStop []context.CancelFunc
+	var stoppedIDs []string
+	for id, s := range m.Scanners {
+		if shouldIgnoreWithSnapshot(snap, s.Container) {
+			if s.Cancel != nil {
+				toStop = append(toStop, s.Cancel)
+			}
+			stoppedIDs = append(stoppedIDs, id)
+		}
+	}
+	for _, id := range stoppedIDs {
+		delete(m.Scanners, id)
+	}
+	m.Mu.Unlock()
+
+	for _, cancel := range toStop {
+		cancel()
+	}
+
+	// Start scanners for containers the new snapshot admits.
+	containers, err := m.Client.ContainerList(m.Ctx, container.ListOptions{All: false})
+	if err != nil {
+		warn("reconcile: failed to list containers", "error", err)
+		return
+	}
+
+	for _, c := range containers {
+		ci := docker.NewContainerInfo(c)
+		if shouldIgnoreWithSnapshot(snap, ci) {
+			continue
+		}
+		m.Mu.Lock()
+		_, exists := m.Scanners[ci.ID]
+		m.Mu.Unlock()
+		if !exists {
+			m.startScanner(c, false)
+		}
+	}
 }
 
 // watchContainerEvents listens for Docker container start/stop/restart events and updates scanners accordingly
@@ -170,22 +341,22 @@ func (m *LogScanManager) watchContainerEvents() {
 
 			switch event.Action {
 			case "start":
-				logger.Log.Infof("Container started: %s", name)
+				infof("Container started: %s", name)
 
 				// Find full container info and start scanner
 				containers, err := m.Client.ContainerList(m.Ctx, container.ListOptions{
 					All: false,
 				})
 				if err != nil {
-					logger.Log.Errorf("Failed to list containers: %v", err)
+					errf("Failed to list containers: %v", err)
 					continue
 				}
 
 				for _, c := range containers {
 					if c.ID == id {
 						ci := docker.NewContainerInfo(c)
-						if shouldIgnoreContainer(ci) {
-							logger.Log.Infof("Ignored container %s due to filters", name)
+						if m.shouldIgnore(ci) {
+							infof("Ignored container %s due to filters", name)
 							continue
 						}
 
@@ -194,7 +365,7 @@ func (m *LogScanManager) watchContainerEvents() {
 					}
 				}
 			case "die", "destroy":
-				logger.Log.Infof("Container stopped/destroyed: %s", name)
+				infof("Container stopped/destroyed: %s", name)
 
 				// Cancel and remove scanner
 				m.Mu.Lock()
@@ -203,13 +374,12 @@ func (m *LogScanManager) watchContainerEvents() {
 						s.Cancel()
 					}
 					delete(m.Scanners, id)
-					logger.Log.Infof("Stopped scanner for container %s", name)
+					infof("Stopped scanner for container %s", name)
 				}
 				m.Mu.Unlock()
 			}
 		case err := <-errsCh:
-			logger.Log.Errorf("Docker event error: %v", err)
-
+			errf("Docker event error: %v", err)
 			return
 		}
 	}
