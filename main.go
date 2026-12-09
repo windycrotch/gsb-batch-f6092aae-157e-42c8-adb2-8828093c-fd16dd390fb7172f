@@ -87,6 +87,10 @@ func mainLow(cfg *config.AppConfig) {
 	encoder.GetLatestSchema = state.SchemaGet
 	db.BuiltinResolveCluster = state.ConnectInfoGet
 
+	// Cancelling this context makes every in-flight atomic registration fail
+	// fast instead of blocking on row locks during shutdown.
+	state.SetShutdownContext(shutdown.Context)
+
 	if err := state.InitManager(shutdown.Context, cfg); err != nil {
 		log.F(err)
 	}

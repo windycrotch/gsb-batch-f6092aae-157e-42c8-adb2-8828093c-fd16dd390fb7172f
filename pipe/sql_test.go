@@ -23,6 +23,7 @@ package pipe
 import (
 	"database/sql"
 	"fmt"
+	"os"
 	"strconv"
 	"testing"
 
@@ -32,6 +33,22 @@ import (
 	"github.com/uber/storagetapper/test"
 	"github.com/uber/storagetapper/types"
 )
+
+// testMySQLDSN builds a MySQL DSN for the test suite, honoring the
+// STORAGETAPPER_TEST_MYSQL_HOST/PORT environment overrides.
+func testMySQLDSN(dbName string) string {
+	host := os.Getenv("STORAGETAPPER_TEST_MYSQL_HOST")
+	if host == "" {
+		host = "localhost"
+	}
+	port := "3306"
+	if p := os.Getenv("STORAGETAPPER_TEST_MYSQL_PORT"); p != "" {
+		if v, err := strconv.ParseUint(p, 10, 16); err == nil && v != 0 {
+			port = strconv.FormatUint(v, 10)
+		}
+	}
+	return fmt.Sprintf("%v:%v@tcp(%v:%v)/%v", types.TestMySQLUser, types.TestMySQLPassword, host, port, dbName)
+}
 
 func msgGenSQLLow(typ string, topic string, f1 int, f2 string, f3 float64) string {
 	switch typ {
@@ -75,13 +92,13 @@ func schemaGenPGSQL(topic string) string {
 
 var DSNnodb = map[string]string{
 	postgres:   "host=localhost port=5432 user=postgres sslmode=disable",
-	mysql:      types.TestMySQLUser + ":" + types.TestMySQLPassword + "@tcp(localhost:3306)/",
+	mysql:      testMySQLDSN(""),
 	clickhouse: "http://localhost:8123/default",
 }
 var DSN = map[string]string{
 	//postgres: "postgres:@tcp(localhost:5432)/sqlpipetest?user=postgres&sslmode=disable",
 	postgres: "host=localhost port=5432 user=postgres sslmode=disable database=sqlpipetest",
-	mysql:    types.TestMySQLUser + ":" + types.TestMySQLPassword + "@tcp(localhost:3306)/sqlpipetest",
+	mysql:    testMySQLDSN("sqlpipetest"),
 	//clickhouse: "tcp://localhost:9500/?database=sqlpipetest&debug=true",
 	clickhouse: "http://localhost:8123/sqlpipetest",
 }

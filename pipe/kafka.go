@@ -416,15 +416,28 @@ func (p *kafkaConsumer) commitConsumerPartitionOffsets() error {
 	return nil
 }
 
-//DeleteKafkaOffsets deletes Kafka offsets of all partitions of specified topic
-func DeleteKafkaOffsets(topic string, conn *sql.DB) error {
+// deleteKafkaOffsetsExecutor performs the actual idempotent offset cleanup. It
+// works both on a standalone connection and inside a transaction.
+func deleteKafkaOffsetsExecutor(exec func(query string, args ...interface{}) (sql.Result, error), topic string) error {
 	log.Debugf("Deleting old Kafka topic offsets: %v", topic)
-	if err := util.ExecSQL(conn, "DELETE FROM kafka_offsets WHERE topic=?", topic); err != nil {
+	if _, err := exec("DELETE FROM kafka_offsets WHERE topic=?", topic); err != nil {
 		if !strings.Contains(err.Error(), "doesn't exist") {
 			return err
 		}
 	}
 	return nil
+}
+
+//DeleteKafkaOffsetsTx deletes Kafka offsets of all partitions of specified
+//topic. It participates in the caller's transaction so that offset cleanup is
+//atomic with the surrounding state changes.
+func DeleteKafkaOffsetsTx(tx *sql.Tx, topic string) error {
+	return deleteKafkaOffsetsExecutor(tx.Exec, topic)
+}
+
+//DeleteKafkaOffsets deletes Kafka offsets of all partitions of specified topic
+func DeleteKafkaOffsets(topic string, conn *sql.DB) error {
+	return deleteKafkaOffsetsExecutor(conn.Exec, topic)
 }
 
 // closeConsumer closes Kafka consumer

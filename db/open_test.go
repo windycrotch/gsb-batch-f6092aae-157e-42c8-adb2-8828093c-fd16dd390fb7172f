@@ -21,6 +21,7 @@
 package db
 
 import (
+	"net"
 	"os"
 	"testing"
 
@@ -34,12 +35,24 @@ import (
 
 var cfg *config.AppConfig
 
+// freePort returns a port number which currently has nothing listening on it.
+// It is used by tests that need a guaranteed-unreachable MySQL endpoint.
+func freePort(t *testing.T) uint16 {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := l.Addr().(*net.TCPAddr)
+	require.NoError(t, l.Close())
+	return uint16(addr.Port)
+}
+
 func connectInfoGetForTest(l *Loc, connType ConnectionType) (*Addr, error) {
-	return &Addr{Host: "localhost", Port: 3306, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword, DB: l.Name}, nil
+	host, port := TestMySQLAddr()
+	return &Addr{Host: host, Port: port, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword, DB: l.Name}, nil
 }
 
 func TestBasic(t *testing.T) {
-	d, err := Open(&Addr{Host: "localhost", Port: 3306, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword})
+	host, port := TestMySQLAddr()
+	d, err := Open(&Addr{Host: host, Port: port, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword})
 	if err != nil {
 		t.Skip("No MySQL connection")
 	}
@@ -47,7 +60,7 @@ func TestBasic(t *testing.T) {
 		t.Fatalf("Close failed")
 	}
 
-	_, err = Open(&Addr{Host: "localhost", Port: 3307, User: "root"})
+	_, err = Open(&Addr{Host: "127.0.0.1", Port: freePort(t), User: "root"})
 	if err == nil {
 		t.Fatalf("Open not failed")
 	}

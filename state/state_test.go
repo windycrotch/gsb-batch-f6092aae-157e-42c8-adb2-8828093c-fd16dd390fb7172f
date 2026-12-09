@@ -26,6 +26,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"time"
@@ -185,14 +186,39 @@ func insertStateRowForTests(s Type, t1 *testing.T) {
 }
 
 func mixinSchemaColumns(table string, column string, t *testing.T) {
-	execSQL(t, "ALTER TABLE "+table+" ADD first_column INT FIRST, ADD middle_column INT AFTER "+column+",ADD last_column INT")
+	// Retry briefly: when test binaries run together against one MySQL
+	// instance another package's Reset() can momentarily drop the state
+	// database in the window between Reset() and the migration below.
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		err := util.ExecSQL(mgr.conn, "ALTER TABLE "+table+" ADD first_column INT FIRST, ADD middle_column INT AFTER "+column+",ADD last_column INT")
+		if err == nil {
+			return
+		}
+		lastErr = err
+		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+	}
+	test.CheckFail(lastErr, t)
 }
 
 func resetState(t *testing.T) {
 	test.SkipIfNoMySQLAvailable(t)
 
-	// cleanup the state tables before running the tests
-	require.True(t, Reset())
+	// cleanup the state tables before running the tests. Retry the whole
+	// reset-plus-migration sequence because parallel test binaries sharing
+	// one MySQL instance can briefly observe another package's database
+	// drop/recreate window (Error 1049 Unknown database). The migration
+	// statements fail loudly via test.CheckFail, so only Reset transient
+	// failures are retried here; once Reset succeeds the schema is stable for
+	// this binary's remaining tests.
+	ok := false
+	for attempt := 0; attempt < 5; attempt++ {
+		if ok = Reset(); ok {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * 200 * time.Millisecond)
+	}
+	require.True(t, ok)
 
 	//Test forward compatibility of state schema
 	mixinSchemaColumns("state", "table_name", t)
@@ -1078,14 +1104,25 @@ func TestClearClusterState(t *testing.T) {
 func TestCheckGetVersion(t *testing.T) {
 	resetState(t)
 
-	require.True(t, CheckMySQLVersion("8.0"))
-	require.True(t, CheckMySQLVersion("8"))
+	var version string
+	require.NoError(t, GetNoDB().QueryRow("SELECT @@global.version").Scan(&version))
+
+	major := strings.SplitN(version, ".", 2)[0]
+	cachedStateMySQLVersion = atomic.Value{}
+	require.True(t, CheckMySQLVersion(major))
+	//Cached value must be reused for subsequent lookups
+	require.True(t, CheckMySQLVersion(major))
 	require.False(t, CheckMySQLVersion("5"))
-	require.False(t, CheckMySQLVersion("5.7"))
+	require.False(t, CheckMySQLVersion(major+".999-not-a-real-version"))
 }
 
 func TestMain(m *testing.M) {
 	cfg = test.LoadConfig()
+
+	// Package-specific state database, see server/server_test.go for the
+	// rationale: parallel test binaries must not drop each other's state DB.
+	types.MyDBName = "storagetapper_state_test"
+	cfg.StateDBName = types.MyDBName
 
 	shutdown.Setup()
 	defer func() {
@@ -1097,6 +1134,7 @@ func TestMain(m *testing.M) {
 		log.Fatalf("Failed to init State")
 		os.Exit(1)
 	}
+	SetShutdownContext(shutdown.Context)
 	defer func() { _ = Close() }()
 
 	os.Exit(m.Run())

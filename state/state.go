@@ -24,7 +24,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -194,7 +193,8 @@ func parseRegRows(rows *sql.Rows) (Type, error) {
 //GetCondLow returns state rows with given condition in the state. Allows to
 //select rows with deleted flag set
 func GetCondLow(deleted bool, cond string, args ...interface{}) (Type, error) {
-	if len(cond) != 0 {
+	// A leading ORDER BY/LIMIT clause must not be turned into a filter AND.
+	if len(cond) != 0 && !strings.HasPrefix(cond, " ORDER") && !strings.HasPrefix(cond, " LIMIT") {
 		cond = " AND " + cond
 	}
 	sd := "IS"
@@ -215,7 +215,9 @@ func GetCond(cond string, args ...interface{}) (Type, error) {
 
 //GetRegCond returns state rows with given condition in the state, rows with deleted flags are ignored
 func GetRegCond(cond string, args ...interface{}) (Type, error) {
-	if len(cond) != 0 && !strings.HasPrefix(cond, " LIMIT") {
+	// The first non-empty clause is a filter (WHERE), ordering or paging
+	// (ORDER BY/LIMIT). Only a leading filter needs the AND connector.
+	if len(cond) != 0 && !strings.HasPrefix(cond, " LIMIT") && !strings.HasPrefix(cond, " ORDER") {
 		cond = " AND " + cond
 	}
 	rows, err := util.QuerySQL(mgr.conn, regSQL+cond, args...)
@@ -629,61 +631,35 @@ func TableRegistered(svc, cluster, sdb, table, input, output string, version int
 }
 
 //RegisterTable adds table for registration. The entry here is subsequently processed later on to update the state
-//table
+//table. It is a backward-compatible wrapper around the atomic registration
+//API: conflicts are reported as false to preserve the historical bool return.
 func RegisterTable(cluster, svc, sdb, table, input, output string, version int, outputFormat string, params string) bool {
-	cluster, svc, sdb, table = SanitizeRegParams(cluster, svc, sdb, table, input)
+	_, err := RegisterTableAtomically(nil, &RegisterRequest{
+		Cluster:      cluster,
+		Service:      svc,
+		DB:           sdb,
+		Table:        table,
+		Input:        input,
+		Output:       output,
+		OutputFormat: outputFormat,
+		Params:       params,
+		Version:      version,
+	})
+	return !log.E(err)
+}
 
-	if params == "" {
-		params = "{}"
-	}
-
-	if !ValidateRegistration(svc, sdb, table, input, output, version) {
-		return false
-	}
-
-	err := util.ExecSQL(mgr.conn, "INSERT INTO registrations(cluster, service, db, table_name, input, output, version, output_format, params) "+
-		"VALUES(?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE deleted_at=NULL,snapshotted_at=NULL,need_snapshot=0,output_format=?,params=?,sync_state=?", cluster, svc, sdb, table, input, output, version, outputFormat, params, outputFormat, params, regStateUnsynced)
+//DeregisterTable removes given table from the state. It is a
+//backward-compatible wrapper around the atomic deregistration API.
+func DeregisterTable(cluster, svc, sdb, table, input, output string, version int) bool {
+	ok, err := DeregisterTableAtomically(nil, cluster, svc, sdb, table, input, output, version)
 	if log.E(err) {
 		return false
 	}
-
-	log.Infof("Registration added: cluster:%v service:%v db:%v tableName:%v, input:%v, output:%v, version:%v, format:%v, params:%v",
-		cluster, svc, sdb, table, input, output, version, outputFormat, params)
-
-	return true
-}
-
-//DeregisterTable removes given table from the state
-func DeregisterTable(cluster, svc, sdb, table, input, output string, version int) bool {
-	cluster, svc, sdb, table = SanitizeRegParams(cluster, svc, sdb, table, input)
-
-	if !ValidateRegistration(svc, sdb, table, input, output, version) {
-		return false
+	if ok {
+		log.Infof("Deregisteration successful, service: %v, cluster: %v, DB: %v, table: %v, input: %v, output: %v, version: %v",
+			svc, cluster, sdb, table, input, output, version)
 	}
-
-	var args = make([]interface{}, 0)
-	args = append(args, regStateUnsynced)
-
-	var cond string
-	cond, args = AddSQLCond(cond, args, "AND", "cluster", "=", cluster)
-	cond, args = AddSQLCond(cond, args, "AND", "service", "=", svc)
-	cond, args = AddSQLCond(cond, args, "AND", "db", "=", sdb)
-	cond, args = AddSQLCond(cond, args, "AND", "table_name", "=", table)
-	cond, args = AddSQLCond(cond, args, "AND", "input", "=", input)
-	cond, args = AddSQLCond(cond, args, "AND", "output", "=", output)
-	cond, args = AddSQLCond(cond, args, "AND", "version", "=", strconv.Itoa(version))
-
-	if len(cond) > 0 {
-		cond = " AND " + cond
-	}
-
-	if log.E(util.ExecSQL(mgr.conn, "UPDATE registrations SET deleted_at=CURRENT_TIMESTAMP, sync_state=? WHERE 1=1"+cond, args...)) {
-		return false
-	}
-
-	log.Infof("Deregisteration successful, service: %v, cluster: %v, DB: %v, table: %v, input: %v, output: %v, version: %v",
-		svc, cluster, sdb, table, input, output, version)
-	return true
+	return ok
 }
 
 //ValidateRegistration validates the registration request

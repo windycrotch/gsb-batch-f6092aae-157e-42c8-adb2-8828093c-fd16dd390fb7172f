@@ -1124,6 +1124,11 @@ func runBenchmarks() {
 func TestMain(m *testing.M) {
 	cfg = test.LoadConfig()
 
+	// Package-specific state database to avoid reset races with other test
+	// binaries sharing the MySQL instance.
+	types.MyDBName = "storagetapper_encoder_test"
+	cfg.StateDBName = types.MyDBName
+
 	shutdown.Setup()
 	defer func() {
 		shutdown.Initiate()

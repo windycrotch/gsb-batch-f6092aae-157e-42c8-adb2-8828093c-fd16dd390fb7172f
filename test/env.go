@@ -66,7 +66,8 @@ func CheckFail(err error, t Failer) {
 
 //MySQLAvailable test if local MySQL instance is running
 func MySQLAvailable() bool {
-	d, err := db.Open(&db.Addr{Host: "localhost", Port: 3306, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword})
+	host, port := db.TestMySQLAddr()
+	d, err := db.Open(&db.Addr{Host: host, Port: port, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword})
 	if err != nil {
 		return false
 	}

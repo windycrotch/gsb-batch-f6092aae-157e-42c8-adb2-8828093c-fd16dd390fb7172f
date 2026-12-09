@@ -156,13 +156,16 @@ func TestOutputTopicNameFormatNegative(t *testing.T) {
 		t.Fatalf("should fail to parse the broken file")
 	}
 
+	// Newer Go versions changed the exact wording of this parse error. The
+	// contract under test is that the malformed template is rejected, so
+	// accept any non-empty parse error instead of pinning the wording.
 	_, err = prepare(t, "output", testFileNeg, "output_topic_name_template:\n  mysql:\n    kafka")
-	if err == nil || err.Error() != `template: mysql.kafka:1: unexpected "}" in operand` {
-		t.Fatalf("should fail to parse the broken file")
+	if err == nil || !strings.Contains(err.Error(), `template: mysql.kafka:`) {
+		t.Fatalf("should fail to parse the broken file, got: %v", err)
 	}
 
 	_, err = prepare(t, "changelog", testFileNeg, "changelog_topic_name_template:\n  mysql:\n    kafka")
-	if err == nil || err.Error() != `template: mysql.kafka:1: unexpected "}" in operand` {
-		t.Fatalf("should fail to parse the broken file")
+	if err == nil || !strings.Contains(err.Error(), `template: mysql.kafka:`) {
+		t.Fatalf("should fail to parse the broken file, got: %v", err)
 	}
 }

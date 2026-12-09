@@ -21,18 +21,24 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/uber/storagetapper/log"
 	"github.com/uber/storagetapper/state"
-
-	"golang.org/x/net/context"
 )
 
+// shutdownTimeout bounds how long in-flight mutating requests may take once
+// the process starts terminating. The task requires registration/deletion
+// requests in progress at shutdown time to finish or fail explicitly within
+// five seconds.
+const shutdownTimeout = 5 * time.Second
+
 var server *http.Server
-var mutex = sync.Mutex{}
+var serverMu sync.Mutex
 
 func init() {
 	http.HandleFunc("/health", healthCheck)
@@ -46,12 +52,12 @@ func init() {
 //StartHTTPServer starts listening and serving traffic on configured port and sets up http routes.
 func StartHTTPServer(port int) {
 	state.EmitRegisteredTablesCount()
-	mutex.Lock()
+	serverMu.Lock()
 
 	server = &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: nil}
 	log.Debugf("HTTP server is listening on %v port", port)
 
-	mutex.Unlock()
+	serverMu.Unlock()
 
 	err := server.ListenAndServe()
 	if err != nil && err != http.ErrServerClosed {
@@ -68,15 +74,26 @@ func healthCheck(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-//Shutdown gracefully stops the server
+//Shutdown gracefully stops the server. It is safe to call more than once:
+//repeated calls are no-ops instead of panicking on a nil server. In-flight
+//requests get at most shutdownTimeout to complete or fail explicitly, and
+//after Shutdown returns no endpoint (including /health) is reachable.
 func Shutdown() {
-	mutex.Lock()
-	defer mutex.Unlock()
-	if server == nil {
+	serverMu.Lock()
+	srv := server
+	server = nil
+	serverMu.Unlock()
+
+	if srv == nil {
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	log.E(server.Shutdown(ctx))
-	server = nil
+	if err := srv.Shutdown(ctx); err != nil {
+		log.E(err)
+		// Shutdown timed out: forcibly close remaining connections so the
+		// process never exits while requests could still be in flight.
+		log.E(srv.Close())
+	}
 }

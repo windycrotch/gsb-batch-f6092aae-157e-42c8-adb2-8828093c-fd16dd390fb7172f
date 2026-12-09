@@ -319,6 +319,22 @@ func (m *Mgr) create() bool {
 		log.Errorf("registrations table create failed: " + err.Error())
 		return false
 	}
+	// kafka_offsets is normally created by the Kafka pipe, but registration
+	// requests delete stale offsets inside the atomic transaction before any
+	// pipe may have been initialized. Create it up front so that the cleanup
+	// never fails merely because the table is missing.
+	err = util.ExecSQL(m.nodbconn, `
+	CREATE TABLE IF NOT EXISTS `+types.MyDBName+`.kafka_offsets (
+		topic VARCHAR(255) CHARACTER SET utf8 NOT NULL,
+		partitionId INT NOT NULL DEFAULT 0,
+		offset BIGINT NOT NULL DEFAULT 0,
+		PRIMARY KEY(topic, partitionId)
+	) ENGINE=INNODB`)
+	if err != nil {
+		log.Errorf("kafka_offsets table create failed: " + err.Error())
+		return false
+	}
+
 	log.Debugf("State DB initialized")
 	return true
 }
@@ -334,12 +350,22 @@ func (m *Mgr) truncate() bool {
 	}
 	defer l.Close()
 
-	err := util.ExecSQL(m.nodbconn, `DROP DATABASE IF EXISTS `+types.MyDBName)
-	if log.E(err) {
-		return false
+	// Retry the drop/create sequence. On some platforms (observed on Windows
+	// with MySQL 8.4) the data dictionary can briefly reject operations right
+	// after DROP DATABASE while the underlying files are still settling, so a
+	// single attempt can fail with a transient 1049/1046 error.
+	for attempt := 0; attempt < 3; attempt++ {
+		err := util.ExecSQL(m.nodbconn, `DROP DATABASE IF EXISTS `+types.MyDBName)
+		if log.E(err) {
+			return false
+		}
+		if m.create() {
+			return true
+		}
+		log.Warnf("State database recreate attempt %d failed, retrying", attempt+1)
+		time.Sleep(time.Duration(attempt+1) * 300 * time.Millisecond)
 	}
-
-	return m.create()
+	return false
 }
 
 // startStateRegSync starts the state registrations tables sync loop

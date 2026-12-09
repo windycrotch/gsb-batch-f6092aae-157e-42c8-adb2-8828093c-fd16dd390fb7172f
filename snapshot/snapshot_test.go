@@ -28,6 +28,7 @@ import (
 	"github.com/uber/storagetapper/shutdown"
 	"github.com/uber/storagetapper/state"
 	"github.com/uber/storagetapper/test"
+	"github.com/uber/storagetapper/types"
 )
 
 func TestCreateNonExistent(t *testing.T) {
@@ -37,6 +38,11 @@ func TestCreateNonExistent(t *testing.T) {
 
 func TestMain(m *testing.M) {
 	cfg = test.LoadConfig()
+
+	// Package-specific state database to avoid reset races with other test
+	// binaries sharing the MySQL instance.
+	types.MyDBName = "storagetapper_snapshot_test"
+	cfg.StateDBName = types.MyDBName
 
 	shutdown.Setup()
 	defer func() {

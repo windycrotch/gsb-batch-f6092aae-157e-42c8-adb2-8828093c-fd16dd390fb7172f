@@ -43,7 +43,6 @@ import (
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/armor"
 	"github.com/ProtonMail/go-crypto/openpgp/packet" //"context"
-	"golang.org/x/sys/unix"
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/uber/storagetapper/config"
@@ -532,14 +531,6 @@ func (p *fileProducer) cancel(f *file) {
 		log.E(err)
 	}
 	log.E(p.fs.Cancel(f.file))
-}
-
-func syncFsMetadata() error {
-	_, _, errno := unix.Syscall(unix.SYS_SYNC, 0, 0, 0)
-	if errno != 0 {
-		return errno
-	}
-	return nil
 }
 
 func (p *fileProducer) closeFile(f *file, graceful bool) error {

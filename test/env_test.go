@@ -34,7 +34,8 @@ func TestBasic(t *testing.T) {
 
 	CheckFail(nil, t)
 
-	conn, err := db.Open(&db.Addr{Host: "localhost", Port: 3306, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword})
+	host, port := db.TestMySQLAddr()
+	conn, err := db.Open(&db.Addr{Host: host, Port: port, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword})
 	CheckFail(err, t)
 
 	ExecSQL(conn, t, "SELECT 1")

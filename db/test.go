@@ -25,10 +25,30 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 
 	"github.com/uber/storagetapper/log"
 	"github.com/uber/storagetapper/types"
 )
+
+// TestMySQLAddr returns the host/port of the local MySQL instance used by the
+// test suite. It can be overridden with the STORAGETAPPER_TEST_MYSQL_HOST and
+// STORAGETAPPER_TEST_MYSQL_PORT environment variables, which is useful when the
+// default port 3306 is occupied by another MySQL instance.
+func TestMySQLAddr() (string, uint16) {
+	host := os.Getenv("STORAGETAPPER_TEST_MYSQL_HOST")
+	if host == "" {
+		host = "localhost"
+	}
+	port := uint16(3306)
+	if p := os.Getenv("STORAGETAPPER_TEST_MYSQL_PORT"); p != "" {
+		if v, err := strconv.ParseUint(p, 10, 16); err == nil && v != 0 {
+			port = uint16(v)
+		}
+	}
+	return host, port
+}
 
 // GetConnInfoForTest return address of local MySQL used by tests
 func GetConnInfoForTest(dbl *Loc, connType ConnectionType, inputType string) (*Addr, error) {
@@ -38,9 +58,10 @@ func GetConnInfoForTest(dbl *Loc, connType ConnectionType, inputType string) (*A
 		return nil, fmt.Errorf("here_you_are")
 	}
 
+	host, port := TestMySQLAddr()
 	return &Addr{
-		Host: "localhost",
-		Port: 3306,
+		Host: host,
+		Port: port,
 		User: types.TestMySQLUser,
 		Pwd:  types.TestMySQLPassword,
 		DB:   dbl.Name,

@@ -7,8 +7,13 @@ import (
 	"github.com/uber/storagetapper/types"
 )
 
+func testGTIDAddr() *Addr {
+	host, port := TestMySQLAddr()
+	return &Addr{Host: host, Port: port, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword}
+}
+
 func TestGetCurrentGTID(t *testing.T) {
-	addr := &Addr{Host: "localhost", Port: 3306, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword}
+	addr := testGTIDAddr()
 	d, err := Open(addr)
 	if err != nil {
 		t.Skip("No MySQL connection")
@@ -23,7 +28,7 @@ func TestGetCurrentGTID(t *testing.T) {
 }
 
 func TestGetCurrentGTIDForDB(t *testing.T) {
-	addr := &Addr{Host: "localhost", Port: 3306, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword}
+	addr := testGTIDAddr()
 	d, err := Open(addr)
 	if err != nil {
 		t.Skip("No MySQL connection")

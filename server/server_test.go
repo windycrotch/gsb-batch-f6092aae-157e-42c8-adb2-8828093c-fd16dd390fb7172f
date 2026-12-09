@@ -177,7 +177,13 @@ func TestSchemaHandler_SchemaRegister(t *testing.T) {
 	outSchema, err := encoder.GetLatestSchema("production", outputSchemaName, TestFormat)
 	test.CheckFail(err, t)
 
-	require.Equal(t, refSchema, outSchema)
+	// The Avro schema name/owner are derived from the database name, which is
+	// package-specific under parallel test runs; derive the expectation the
+	// same way instead of hardcoding the default state DB name.
+	want := *refSchema
+	want.Owner = TestDB
+	want.Name = TestDB + "_" + TestTbl
+	require.Equal(t, &want, outSchema)
 
 	dropTestSchemaTable(t)
 }
@@ -208,7 +214,10 @@ func TestSchemaHandler_SchemaChange(t *testing.T) {
 	require.Equal(t, 13, len(outSchema.Fields))
 	require.Equal(t, types.AvroField{Name: "dcml", Type: []types.AvroPrimitiveType{"null", "double"}, Default: interface{}(nil), Doc: ""}, outSchema.Fields[9])
 	outSchema.Fields = append(outSchema.Fields[:9], outSchema.Fields[10:13]...)
-	require.Equal(t, refSchema, outSchema)
+	wantChange := *refSchema
+	wantChange.Owner = TestDB
+	wantChange.Name = TestDB + "_" + TestTbl
+	require.Equal(t, &wantChange, outSchema)
 
 	dropTestSchemaTable(t)
 }
@@ -248,6 +257,9 @@ func TestStartStop(t *testing.T) {
 	test.Assert(t, string(body) == "OK", "got: %v", string(body))
 
 	Shutdown()
+	// Repeated shutdown must be a no-op, never a nil-pointer panic.
+	Shutdown()
+	Shutdown()
 
 	//Wait while server shuts down
 	for i := 0; i < 10; i++ {
@@ -265,6 +277,16 @@ func TestMain(m *testing.M) {
 	var err error
 	encoder.GetLatestSchema = state.SchemaGet
 
+	// Use a package-specific state database. When several package test
+	// binaries run against the same MySQL instance (go test ./...), each one
+	// drops/recreates the state DB in Reset(); distinct names keep the
+	// binaries from racing on each other's databases.
+	types.MyDBName = "storagetapper_server_test"
+	cfg.StateDBName = types.MyDBName
+	// TestDB is a package-level var captured before TestMain; keep it in sync
+	// so the schema tests target the same renamed state database.
+	TestDB = types.MyDBName
+
 	shutdown.Setup()
 	defer func() {
 		shutdown.Initiate()
@@ -274,6 +296,7 @@ func TestMain(m *testing.M) {
 	if err := state.InitManager(shutdown.Context, cfg); err != nil {
 		os.Exit(1)
 	}
+	state.SetShutdownContext(shutdown.Context)
 	defer state.Close()
 
 	DBConn, err = db.OpenService(&db.Loc{Service: TestSvc, Name: TestDB}, "", types.InputMySQL)

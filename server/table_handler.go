@@ -21,6 +21,7 @@
 package server
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,8 +32,11 @@ import (
 	"time"
 
 	"github.com/uber/storagetapper/config"
+	"github.com/uber/storagetapper/db"
+	"github.com/uber/storagetapper/encoder"
 	"github.com/uber/storagetapper/log"
 	"github.com/uber/storagetapper/pipe"
+	"github.com/uber/storagetapper/schema"
 	"github.com/uber/storagetapper/state"
 	"github.com/uber/storagetapper/types"
 )
@@ -55,6 +59,131 @@ type tableCmdReq struct {
 	Version       int
 	CreateTopic   bool
 	AutoVersion   bool
+}
+
+// conflictStatusCode is returned for concurrent registration conflicts. The
+// remaining failures keep the historical 500 mapping.
+const conflictStatusCode = http.StatusConflict
+
+// buildSchemaBody reads the source table schema and prepares the version
+// independent schema body. The final name is resolved inside the atomic
+// transaction once the version is known, which keeps schema publication part
+// of the same transaction as the registration itself.
+func buildSchemaBody(t *tableCmdReq) (*state.SchemaBody, error) {
+	avroSchema, err := schema.ConvertToAvro(&db.Loc{Cluster: t.Cluster, Service: t.Service, Name: t.DB}, t.Table, t.Input, t.OutputFormat)
+	if err != nil {
+		return nil, err
+	}
+	body := string(avroSchema)
+	return &state.SchemaBody{
+		Type: t.OutputFormat,
+		Body: body,
+		NameFor: func(version int) (string, error) {
+			return encoder.GetOutputSchemaName(t.Service, t.DB, t.Table, t.Input, t.Output, version)
+		},
+	}, nil
+}
+
+// createKafkaTopics creates the changelog/output Kafka topics when requested.
+// Topic creation must finish before the state transaction commits, because it
+// cannot be rolled back; it is idempotent so a retried request converges.
+func createKafkaTopics(t *tableCmdReq, now time.Time) error {
+	if !t.CreateTopic || t.Output != "kafka" {
+		return nil
+	}
+	changelog, err := config.Get().GetChangelogTopicName(t.Service, t.DB, t.Table, t.Input, "kafka", t.Version, now)
+	if err != nil {
+		return err
+	}
+	if err = createKafkaTopic(changelog, t.Input, t.Service, t.DB, t.Table); err != nil {
+		return err
+	}
+	output, err := config.Get().GetOutputTopicName(t.Service, t.DB, t.Table, t.Input, "kafka", t.Version, now)
+	if err != nil {
+		return err
+	}
+	return createKafkaTopic(output, t.Input, t.Service, t.DB, t.Table)
+}
+
+func handleAddCmd(r *http.Request, t *tableCmdReq) error {
+	fillSQLFormat(t)
+
+	if !checkSQLFormat(t.Output, t.OutputFormat) {
+		return fmt.Errorf("incompatible output format. MySQL, Postgres, ClickHouse outputs only support SQL output format")
+	}
+	if t.Params != "" {
+		v := &config.TableParams{}
+		if err := json.Unmarshal([]byte(t.Params), v); err != nil {
+			return fmt.Errorf("invalid table params value: %v", err)
+		}
+	}
+
+	now := time.Now()
+
+	// The changelog topic name is version independent for auto-versioned
+	// requests because the default template only renders the version when it
+	// is non-zero; auto-version keeps Version=0 until the transaction assigns
+	// it, matching the historical behavior. Resolve it once so every retry
+	// cleans up the very same offsets.
+	changelogTopic, err := config.Get().GetChangelogTopicName(t.Service, t.DB, t.Table, t.Input, t.Output, t.Version, now)
+	if err != nil {
+		return err
+	}
+
+	// Read and convert the source table schema before opening the state
+	// transaction. The write itself is an idempotent upsert inside the
+	// transaction, keyed by the version resolved there.
+	var schemaBody *state.SchemaBody
+	if t.PublishSchema != "" && t.Input == types.InputMySQL {
+		schemaBody, err = buildSchemaBody(t)
+		if err != nil {
+			return err
+		}
+	}
+
+	if err = createKafkaTopics(t, now); err != nil {
+		return err
+	}
+
+	req := &state.RegisterRequest{
+		Cluster:      t.Cluster,
+		Service:      t.Service,
+		DB:           t.DB,
+		Table:        t.Table,
+		Input:        t.Input,
+		Output:       t.Output,
+		OutputFormat: t.OutputFormat,
+		Params:       t.Params,
+		Version:      t.Version,
+		AutoVersion:  t.AutoVersion,
+		SchemaBody:   schemaBody,
+		ExtraSteps: []state.ExtraTxStep{
+			// Old consumer offsets must not survive a re-registration; the
+			// cleanup joins the same transaction as the registration itself.
+			func(tx *sql.Tx) error { return pipe.DeleteKafkaOffsetsTx(tx, changelogTopic) },
+		},
+	}
+
+	out, err := state.RegisterTableAtomically(r.Context(), req)
+	if err != nil {
+		return err
+	}
+	t.Version = out.Version
+
+	log.Infof("Table registration committed: service=%v cluster=%v db=%v table=%v input=%v output=%v version=%v merged=%v",
+		t.Service, t.Cluster, t.DB, t.Table, t.Input, t.Output, t.Version, out.Merged)
+	return nil
+}
+
+func handleDelCmd(r *http.Request, t *tableCmdReq) error {
+	ok, err := state.DeregisterTableAtomically(r.Context(), t.Cluster, t.Service, t.DB, t.Table, t.Input, t.Output, t.Version)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("error deregistering table")
+	}
+	return nil
 }
 
 type tableListResponse struct {
@@ -87,56 +216,6 @@ func fillSQLFormat(t *tableCmdReq) {
 	}
 }
 
-func handleAddCmd(_ http.ResponseWriter, t *tableCmdReq) error {
-	fillSQLFormat(t)
-
-	if !checkSQLFormat(t.Output, t.OutputFormat) {
-		return fmt.Errorf("incompatible output format. MySQL, Postgres, ClickHouse outputs only support SQL output format")
-	}
-	if t.Params != "" {
-		v := &config.TableParams{}
-		err := json.Unmarshal([]byte(t.Params), v)
-		if err != nil {
-			return fmt.Errorf("invalid table params value: %v", err)
-		}
-	}
-	if t.AutoVersion {
-		var err error
-		t.Version, err = state.TableMaxVersion(t.Service, t.Cluster, t.DB, t.Table, t.Input, t.Output)
-		if err != nil {
-			return err
-		}
-		t.Version++
-	}
-	if t.PublishSchema != "" && t.Input == types.InputMySQL {
-		err := SchemaRegister(t.Service, t.Cluster, t.DB, t.Table, t.Input, t.Output, t.Version, t.OutputFormat, t.PublishSchema, t.CreateTopic && t.Output == "kafka")
-		if err != nil {
-			return err
-		}
-	}
-	tn, err := config.Get().GetChangelogTopicName(t.Service, t.DB, t.Table, t.Input, t.Output, t.Version, time.Now())
-	if err != nil {
-		return err
-	}
-	//TODO: Implement generic interface for handing offsets in pipe
-	if err := pipe.DeleteKafkaOffsets(tn, state.GetDB()); err != nil {
-		return err
-	}
-	if !state.RegisterTable(t.Cluster, t.Service, t.DB, t.Table, t.Input, t.Output, t.Version, t.OutputFormat, t.Params) {
-		return errors.New("error registering table")
-	}
-
-	return nil
-}
-
-func handleDelCmd(_ http.ResponseWriter, t *tableCmdReq) error {
-	if !state.DeregisterTable(t.Cluster, t.Service, t.DB, t.Table, t.Input, t.Output, t.Version) {
-		return errors.New("error deregistering table")
-	}
-
-	return nil
-}
-
 func handleListCmd(w http.ResponseWriter, t *tableCmdReq) error {
 	var err error
 	var cond string
@@ -153,6 +232,11 @@ func handleListCmd(w http.ResponseWriter, t *tableCmdReq) error {
 	}
 
 	cond, args = addFilter(cond, args, []string{"cluster", "service", "db", "table_name", "input", "output", "output_format"}, t.Filter)
+
+	// Deterministic ordering makes paginated responses stable across calls and
+	// lets MySQL serve the pages straight from the registrations unique index
+	// instead of sorting, keeping the p95/p99 latency budget on large tables.
+	cond += " ORDER BY service, cluster, db, table_name, input, output, version"
 
 	if t.Offset != 0 || t.Limit != 0 {
 		if t.Limit == 0 && t.Offset != 0 {
@@ -211,6 +295,12 @@ func parseTableForm(w http.ResponseWriter, r *http.Request) *tableCmdReq {
 		t.PublishSchema = strings.ToLower(r.FormValue("publishSchema"))
 		s := strings.ToLower(r.FormValue("createTopic"))
 		t.CreateTopic = s == "true" || s == "1"
+		// Both encodings of a boolean form field are accepted so that JSON and
+		// form requests trigger identical atomic semantics.
+		switch strings.ToLower(r.FormValue("autoVersion")) {
+		case "true", "1":
+			t.AutoVersion = true
+		}
 		if r.FormValue("version") != "" {
 			i, err := strconv.ParseInt(r.FormValue("version"), 10, 32)
 			if log.E(err) {
@@ -259,19 +349,32 @@ func tableCmd(w http.ResponseWriter, r *http.Request) {
 	} else if (t.Cmd == "del" || t.Cmd == "add") && (len(t.Input) == 0 || len(t.Output) == 0) {
 		err = fmt.Errorf("parameters(input,output) must not be empty for '%v' command", t.Cmd)
 	} else if t.Cmd == "del" {
-		err = handleDelCmd(w, t)
+		err = handleDelCmd(r, t)
 	} else if t.Cmd == "add" {
-		err = handleAddCmd(w, t)
+		err = handleAddCmd(r, t)
 	} else {
 		err = errors.New("unknown command (possible commands add/del/list)")
 	}
 	if err != nil {
 		log.Errorf("Table http: cmd=%v, service=%v, cluster=%v, db=%v, table=%v, input=%v, output=%v, version=%v, outputFormat=%v, error=%v", t.Cmd, t.Service, t.Cluster, t.DB, t.Table, t.Input, t.Output, t.Version, t.OutputFormat, err)
 
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, err.Error(), statusForError(err))
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
+}
+
+// statusForError maps the typed state errors onto HTTP status codes while
+// preserving 500 for every other, unexpected failure.
+func statusForError(err error) int {
+	switch {
+	case errors.Is(err, state.ErrConflict):
+		return conflictStatusCode
+	case errors.Is(err, state.ErrShuttingDown):
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
 }

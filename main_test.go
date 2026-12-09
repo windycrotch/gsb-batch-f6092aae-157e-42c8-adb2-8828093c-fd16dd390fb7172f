@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -216,7 +217,8 @@ func waitAllEventsStreamed(format string, c pipe.Consumer, sseqno int, seqno int
 }
 
 func initTestDB(t *testing.T) {
-	conn, err := db.Open(&db.Addr{Host: "localhost", Port: 3306, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword, DB: ""})
+	host, port := db.TestMySQLAddr()
+	conn, err := db.Open(&db.Addr{Host: host, Port: port, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword, DB: ""})
 	require.NoError(t, err)
 
 	test.ExecSQL(conn, t, "DROP DATABASE IF EXISTS "+types.MyDBName)
@@ -238,8 +240,9 @@ func addTable(format string, tableNum string, output string, t *testing.T) {
 
 	//Insert some test cluster connection info
 	if tableNum == "1" {
+		_, testPort := db.TestMySQLAddr()
 		err := util.HTTPPostJSON("http://localhost:7836/cluster",
-			`{"cmd" : "add", "name" : "e2e_test_cluster1", "host" : "localhost", "port" : 3306,
+			`{"cmd" : "add", "name" : "e2e_test_cluster1", "host" : "localhost", "port" : `+strconv.Itoa(int(testPort))+`,
 				"user" : "`+types.TestMySQLUser+`", "pw" : "`+types.TestMySQLPassword+`"}`)
 		test.CheckFail(err, t)
 	}
@@ -251,7 +254,8 @@ func addTable(format string, tableNum string, output string, t *testing.T) {
 	test.CheckFail(err, t)
 
 	if tableNum == "1" {
-		conn, err := db.Open(&db.Addr{Host: "localhost", Port: 3306, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword, DB: ""})
+		host, port := db.TestMySQLAddr()
+		conn, err := db.Open(&db.Addr{Host: host, Port: port, User: types.TestMySQLUser, Pwd: types.TestMySQLPassword, DB: ""})
 		test.CheckFail(err, t)
 		test.ExecSQL(conn, t, "UPDATE "+types.MyDBName+".cluster_state SET seqno=0 WHERE cluster='e2e_test_cluster1'")
 		err = conn.Close()
@@ -387,7 +391,8 @@ func testStep(inPipeType string, bufferFormat string, outPipeType string, outPip
 	//First message of non avro stream is schema
 	prepareSchemaResult(outPipeFormat, 0, 1, false, &result)
 
-	conn, err := db.Open(&db.Addr{Host: "localhost", Port: 3306, User: types.TestMySQLUser,
+	host, port := db.TestMySQLAddr()
+	conn, err := db.Open(&db.Addr{Host: host, Port: port, User: types.TestMySQLUser,
 		Pwd: types.TestMySQLPassword, DB: "e2e_test_db1"})
 	require.NoError(t, err)
 

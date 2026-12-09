@@ -21,9 +21,7 @@
 package shutdown
 
 import (
-	"fmt"
 	"os"
-	"syscall"
 	"testing"
 	"time"
 
@@ -32,14 +30,6 @@ import (
 )
 
 const numProcs int32 = 57
-
-func sigTerm(t *testing.T) {
-	err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM)
-	if err != nil {
-		fmt.Printf("TestBool: Error: %v", err)
-		t.FailNow()
-	}
-}
 
 func worker() {
 	<-InitiatedCh()

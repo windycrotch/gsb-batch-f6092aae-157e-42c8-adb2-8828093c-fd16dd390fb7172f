@@ -24,14 +24,32 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"os"
 	"path"
 	"runtime"
+	"strconv"
 	"testing"
 
 	gomysql "github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/stretchr/testify/require"
 	"github.com/uber/storagetapper/types"
 )
+
+// testMySQLAddr mirrors db.TestMySQLAddr. It is duplicated here because the
+// util package must not depend on the db package.
+func testMySQLAddr() (string, uint16) {
+	host := os.Getenv("STORAGETAPPER_TEST_MYSQL_HOST")
+	if host == "" {
+		host = "localhost"
+	}
+	port := uint16(3306)
+	if p := os.Getenv("STORAGETAPPER_TEST_MYSQL_PORT"); p != "" {
+		if v, err := strconv.ParseUint(p, 10, 16); err == nil && v != 0 {
+			port = uint16(v)
+		}
+	}
+	return host, port
+}
 
 //checkFail is a copy from test package to avoid cyclic dependencies
 func checkFail(err error, t *testing.T) {
@@ -44,7 +62,8 @@ func checkFail(err error, t *testing.T) {
 }
 
 func TestBasic(t *testing.T) {
-	conn, err := sql.Open("mysql", fmt.Sprintf("%v:%v@tcp(%v:%v)/%v", types.TestMySQLUser, types.TestMySQLPassword, "localhost", 3306, ""))
+	host, port := testMySQLAddr()
+	conn, err := sql.Open("mysql", fmt.Sprintf("%v:%v@tcp(%v:%v)/%v", types.TestMySQLUser, types.TestMySQLPassword, host, port, ""))
 	if err != nil {
 		t.Skip("Can't connect to MySQL")
 	}

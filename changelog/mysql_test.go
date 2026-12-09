@@ -1294,6 +1294,11 @@ func TestMain(m *testing.M) {
 	cfg = test.LoadConfig()
 	cfg.MaxNumProcs = 1
 
+	// Package-specific state database to avoid reset races with other test
+	// binaries sharing the MySQL instance.
+	types.MyDBName = "storagetapper_changelog_test"
+	cfg.StateDBName = types.MyDBName
+
 	saveCfg = *cfg
 
 	//MySQL 5.6 default, to test zero dates
