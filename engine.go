@@ -1,6 +1,7 @@
 package vodka
 
 import (
+	"context"
 	"html/template"
 	"log"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/julienschmidt/httprouter"
@@ -28,6 +30,11 @@ type Engine struct {
 	trustedProxies []*net.IPNet
 	templates      map[string]*template.Template
 	templatesMu    sync.RWMutex
+	sse            sseRegistry
+
+	// srv is the *http.Server owned by Run so Shutdown can drain it.
+	srvMu sync.Mutex
+	srv   *http.Server
 	*RouterGroup
 }
 
@@ -79,8 +86,48 @@ func (e *Engine) Run(addr string) error {
 
 	log.Printf(Green+"Pouring Vodka on %s\n"+Reset, addr)
 
+	srv := &http.Server{Addr: addr, Handler: e}
+	e.srvMu.Lock()
+	e.srv = srv
+	e.srvMu.Unlock()
+
 	// Using net/http
-	return http.ListenAndServe(addr, e)
+	return srv.ListenAndServe()
+}
+
+// Shutdown gracefully stops a server started with Run. It first terminates
+// every open SSE stream (each handler unblocks from SSEContext.Done() and
+// releases its quota), then drains ordinary in-flight HTTP requests.
+//
+// SSE streams are force-finished with a 2s write deadline, and the default
+// server Shutdown timeout is 3s, which satisfies the requirement that all
+// streams end and release within 3 seconds of shutdown. Pass a custom context
+// to change the overall bound.
+//
+// Because all limiters keep their counters in memory, a restarted process
+// starts with zero SSE quota usage — no stale counts survive.
+func (e *Engine) Shutdown(ctx context.Context) error {
+	// 1. Stop all long-lived streams first so they cannot hold Shutdown open.
+	e.CloseAllSSE()
+
+	e.srvMu.Lock()
+	srv := e.srv
+	e.srv = nil
+	e.srvMu.Unlock()
+
+	if srv == nil {
+		// Run was never used (e.g. engine served through httptest): closing
+		// streams is all that is needed.
+		return nil
+	}
+
+	// 2. Drain ordinary requests.
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+	}
+	return srv.Shutdown(ctx)
 }
 
 // LoadHTMLGlob parses and caches templates from a glob pattern
@@ -290,16 +337,40 @@ func (e *Engine) AllowWSOrigins(origins []string) {
 }
 
 // SSE registers a Server-Sent Events handler at the given path.
-// The response is kept open and events are pushed to the client until it disconnects.
-// Group middlewares run before the SSE stream is opened.
+// The response is kept open and events are pushed to the client until it
+// disconnects or the stream is closed server-side (SSEContext.Close,
+// Engine.CloseAllSSE, Engine.Shutdown). Group middlewares run before the
+// stream is opened; an aborted middleware prevents any stream resource from
+// being created.
 func (rg *RouterGroup) SSE(relativePath string, handler SSEHandlerFunc) {
+	rg.openSSE(relativePath, nil, handler)
+}
+
+// SSELimited registers an SSE handler guarded by a per-client-IP concurrency
+// limiter. All streams sharing one egress IP draw from the same quota.
+//
+// Quota lifecycle:
+//   - A slot is acquired only after every middleware passed and immediately
+//     before the stream opens. If acquisition fails, a 429 is returned with no
+//     stream created and no slot occupied.
+//   - The slot is released exactly once, when the stream finishes — whether
+//     that is a client disconnect, a normal handler return, a failed write,
+//     SSEContext.Close, CloseAllSSE or Shutdown.
+//   - Existing streams are never affected when a new request is rejected.
+func (rg *RouterGroup) SSELimited(relativePath string, limiter *SSELimiter, handler SSEHandlerFunc) {
+	rg.openSSE(relativePath, limiter, handler)
+}
+
+func (rg *RouterGroup) openSSE(relativePath string, limiter *SSELimiter, handler SSEHandlerFunc) {
 	absolutePath := rg.prefix + relativePath
 
+	// Snapshot group middlewares at registration time.
 	middlewares := make([]HandlerFunc, len(rg.middlewares))
 	copy(middlewares, rg.middlewares)
 
 	rg.engine.router.GET(absolutePath, func(w http.ResponseWriter, r *http.Request, params httprouter.Params) {
-		// Run group middlewares (auth, rate limiting, etc.) before opening the stream.
+		// Run group middlewares (auth, generic rate limiting, etc.) before
+		// opening the stream.
 		if len(middlewares) > 0 {
 			c := &Context{
 				Writer:   w,
@@ -321,10 +392,40 @@ func (rg *RouterGroup) SSE(relativePath string, handler SSEHandlerFunc) {
 			return
 		}
 
+		// Concurrency quota: decide before any stream resource exists.
+		var clientIP string
+		if limiter != nil {
+			ipCtx := &Context{Request: r, engine: rg.engine}
+			clientIP = ipCtx.ClientIP()
+			if !limiter.tryAcquire(clientIP) {
+				limiter.rejected.Add(1)
+				rejectSSE(w)
+				return
+			}
+			limiter.allowed.Add(1)
+		}
+
+		// From here on every exit path must release the slot exactly once.
+		released := false
+		release := func() {
+			if limiter != nil && !released {
+				released = true
+				limiter.release(clientIP)
+			}
+		}
+
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no") // disable nginx buffering
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush() // headers reach the client immediately -> fast connect latency
+
+		// Register the live stream. The registry's teardown path (registry
+		// removal + quota release) runs from the single finish() call, so
+		// quota is reclaimed even for handlers that ignore Done() and only
+		// exit via a failed write or server-side termination.
+		stream := rg.engine.sse.add(w, release)
 
 		sc := &SSEContext{
 			Writer:  w,
@@ -332,9 +433,35 @@ func (rg *RouterGroup) SSE(relativePath string, handler SSEHandlerFunc) {
 			Keys:    make(map[string]any),
 			Params:  params,
 			Request: r,
+			stream:  stream,
 		}
 
-		handler(sc)
+		// Client disconnect watcher: net/http cancels the request context when
+		// the TCP connection goes away. finish() then stops writes (2s write
+		// deadline) and reclaims the slot regardless of what the handler does.
+		go func() {
+			select {
+			case <-r.Context().Done():
+				stream.finish()
+			case <-stream.done:
+			}
+		}()
+
+		// Deferred teardown covers panicking handlers too: the slot and
+		// registry entry are reclaimed before net/http's own recovery closes
+		// the connection, so a panic can never leak quota.
+		defer stream.finish()
+		func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					log.Printf(Red+"[Vodka Panic Recovery] SSE handler panic: %v\n"+Reset, rec)
+				}
+			}()
+			handler(sc)
+		}()
+
+		// Normal handler return / panic-free completion.
+		stream.finish()
 	})
 }
 

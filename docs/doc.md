@@ -551,12 +551,66 @@ app.SSE("/events/feed/:topic", func(c *vodka.SSEContext) {
 
 ### Client Disconnect Detection
 
-`c.Done()` returns a channel that is closed when the client disconnects. Always select on it to avoid goroutine leaks.
+`c.Done()` returns a channel that is closed when the stream ends — either the
+client disconnects or the server closes it (`c.Close()`, `Engine.CloseAllSSE()`
+or `Engine.Shutdown()`). Always select on it to stop writing and return
+promptly; the framework also enforces a 2-second write deadline so a blocked
+write cannot outlive the stream:
 
 ```go
 case <-c.Done():
     return
 ```
+
+### Per-IP Concurrency Limiting for SSE
+
+A generic per-request rate limiter is the wrong tool for long-lived event
+streams: tabs behind one egress IP steal each other's tokens, and a closed tab
+does not refund anything. `SSELimited` instead caps the number of
+**concurrently open streams per client IP**. All streams from one IP share one
+quota; each stream holds a slot only while open and releases it exactly once
+when it ends (client disconnect, handler return, failed write, `c.Close()`,
+`CloseAllSSE()` or `Shutdown()`). A request that would exceed the quota gets a
+fast `429` — no stream is created and no slot is occupied, so existing streams
+are never affected. Once a slot is released, new streams establish normally.
+
+```go
+limiter := vodka.NewSSELimiter(5) // at most 5 open SSE streams per client IP
+
+app.SSELimited("/events", limiter, func(c *vodka.SSEContext) {
+    ticker := time.NewTicker(time.Second)
+    defer ticker.Stop()
+    for {
+        select {
+        case <-c.Done():
+            return
+        case t := <-ticker.C:
+            if err := c.Send("tick", vodka.M{"time": t.Unix()}); err != nil {
+                return
+            }
+        }
+    }
+})
+
+app.GET("/stats", func(c *vodka.Context) {
+    c.JSON(200, vodka.M{"active": limiter.TotalActive()})
+})
+```
+
+Server-side control and graceful shutdown:
+
+```go
+app.CloseAllSSE()                 // terminate every stream; slots release at once
+
+ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+defer cancel()
+app.Shutdown(ctx)                 // all SSE streams end within 3s, then HTTP drains
+```
+
+The limiter is purely in-memory: restarting the process starts from zero
+counters. A runnable demo plus a load generator (200 streams + 50
+connect/disconnect cycles per second) lives in
+`examples/sse-rate-limited`.
 
 ### SSELogger Mixer
 
