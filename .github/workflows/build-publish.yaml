@@ -1,0 +1,153 @@
+name: Build and Publish Artifacts
+
+on:
+  pull_request:
+  workflow_call:
+    inputs:
+      tag_name:
+        description: 'The release tag name (e.g. v2.0.0)'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'The release tag name (e.g. v2.0.0)'
+        required: true
+        type: string
+
+jobs:
+  # Run tests and format check
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Run tests
+        run: make test
+
+  # Build binaries for multiple platforms
+  binary-build:
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        goos: [linux, darwin]
+        goarch: [arm64, amd64]
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag_name || github.ref }}
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Build
+        run: |
+          VERSION=${{ inputs.tag_name || github.ref_name }}
+          BUILD_DATE=$(date +%Y%m%d-%H:%M:%S)
+          GIT_REVISION=${GITHUB_SHA}
+          GIT_BRANCH=${{ inputs.tag_name || github.ref_name }}
+
+          GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} go build \
+            -ldflags "-X github.com/prometheus/common/version.BuildDate=${BUILD_DATE} \
+                      -X github.com/prometheus/common/version.BuildUser=github-actions \
+                      -X github.com/prometheus/common/version.Branch=${GIT_BRANCH} \
+                      -X github.com/prometheus/common/version.Revision=${GIT_REVISION} \
+                      -X github.com/prometheus/common/version.Version=${VERSION}" \
+            -o prometheus-mailgun-exporter-${{ matrix.goos }}-${{ matrix.goarch }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: prometheus-mailgun-exporter-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: ./prometheus-mailgun-exporter-${{ matrix.goos }}-${{ matrix.goarch }}
+
+  # Upload binaries to GitHub Release
+  binary-release:
+    if: inputs.tag_name != ''
+    needs: binary-build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: prometheus-mailgun-exporter-*
+          merge-multiple: true
+
+      - name: Generate SHA256 Checksum
+        run: shasum -a 256 prometheus-mailgun-exporter-* > sha256sums.txt
+
+      - name: Upload artifacts to GitHub Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        with:
+          tag_name: ${{ inputs.tag_name }}
+          draft: false
+          prerelease: false
+          files: |
+            ./sha256sums.txt
+            ./prometheus-mailgun-exporter-*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Build and publish Docker image to ghcr.io
+  docker-ghcr:
+    needs: test
+    if: inputs.tag_name != ''
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.tag_name }}
+
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern=v{{version}},value=${{ inputs.tag_name }}
+            type=raw,value={{date 'YYYYMMDD[T]HHmmss'}}-{{sha}}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push to ghcr.io
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          file: Dockerfile
+          context: .
+          build-args: |
+            BUILD_USER=github-actions
+            GIT_BRANCH=${{ inputs.tag_name }}
+            GIT_REVISION=${{ github.sha }}
+            VERSION=${{ steps.meta.outputs.version }}
