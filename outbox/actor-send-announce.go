@@ -1,0 +1,29 @@
+package outbox
+
+import (
+	"github.com/benpate/hannibal/datetime"
+	"github.com/benpate/hannibal/streams"
+	"github.com/benpate/hannibal/vocab"
+	"github.com/benpate/rosetta/mapof"
+	"github.com/rs/zerolog/log"
+)
+
+// SendAnnounce announces (boosts) an object to the Actor's followers and the
+// object's addressees.
+func (actor *Actor) SendAnnounce(announceID string, object streams.Document) {
+
+	if canDebug() {
+		log.Debug().Msg("outbox.Actor.SendAnnounce: " + announceID)
+	}
+
+	message := mapof.Any{
+		vocab.AtContext:         vocab.ContextTypeActivityStreams,
+		vocab.PropertyType:      vocab.ActivityTypeAnnounce,
+		vocab.PropertyID:        announceID,
+		vocab.PropertyActor:     actor.actorID,
+		vocab.PropertyObject:    object.Map(),
+		vocab.PropertyPublished: datetime.Now(),
+	}
+
+	actor.Send(message, actor.followers, object.RangeAddressees())
+}

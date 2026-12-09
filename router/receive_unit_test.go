@@ -1,0 +1,317 @@
+package router
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/benpate/derp"
+	"github.com/benpate/hannibal/streams"
+	"github.com/benpate/hannibal/validator"
+	"github.com/benpate/hannibal/vocab"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// stubValidator is a Validator that always returns the configured result.
+type stubValidator struct {
+	result validator.Result
+}
+
+// Validate returns the configured result, whatever the request and document
+func (s stubValidator) Validate(_ *http.Request, _ *streams.Document) validator.Result {
+	return s.result
+}
+
+const followActivityJSON = `{
+	"@context": "https://www.w3.org/ns/activitystreams",
+	"id": "https://example.com/activities/1",
+	"type": "Follow",
+	"actor": "https://example.com/users/alice",
+	"object": "https://example.com/users/bob"
+}`
+
+/******************************************
+ * validateRequest -- the validator-chain logic
+ ******************************************/
+
+// TestValidateRequest confirms the short-circuit semantics of the validator
+// chain: the first Valid/Invalid result decides, Unknown continues, and an empty
+// or all-Unknown chain fails closed.
+func TestValidateRequest(t *testing.T) {
+
+	request := newActivityRequest(followActivityJSON)
+	document := streams.NewDocument(map[string]any{})
+
+	check := func(name string, validators []Validator, expected bool) {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, expected, validateRequest(request, &document, validators))
+		})
+	}
+
+	valid := stubValidator{validator.ResultValid}
+	invalid := stubValidator{validator.ResultInvalid}
+	unknown := stubValidator{validator.ResultUnknown}
+
+	// A single Valid result passes.
+	check("single valid", []Validator{valid}, true)
+
+	// A single Invalid result fails.
+	check("single invalid", []Validator{invalid}, false)
+
+	// Unknown then Valid -> passes (Unknown continues the chain).
+	check("unknown then valid", []Validator{unknown, valid}, true)
+
+	// Unknown then Invalid -> fails.
+	check("unknown then invalid", []Validator{unknown, invalid}, false)
+
+	// Invalid wins even if a later validator would say Valid (first decisive
+	// result short-circuits).
+	check("invalid before valid", []Validator{invalid, valid}, false)
+
+	// An all-Unknown chain fails closed.
+	check("all unknown", []Validator{unknown, unknown}, false)
+
+	// An empty validator chain fails closed -- nothing could vouch for it.
+	check("empty chain", []Validator{}, false)
+}
+
+/******************************************
+ * ReceiveRequest
+ ******************************************/
+
+// TestReceiveRequest_Valid confirms a well-formed, validated request is parsed
+// into the expected activity.
+func TestReceiveRequest_Valid(t *testing.T) {
+
+	request := newActivityRequest(followActivityJSON)
+	client := streams.NewDefaultClient()
+
+	activity, err := ReceiveRequest(request, client,
+		WithValidators(stubValidator{validator.ResultValid}))
+
+	require.NoError(t, err)
+	assert.Equal(t, vocab.ActivityTypeFollow, activity.Type())
+	assert.Equal(t, "https://example.com/activities/1", activity.ID())
+}
+
+// TestReceiveRequest_Rejected confirms a request that fails validation is
+// rejected with an error and a nil document.
+func TestReceiveRequest_Rejected(t *testing.T) {
+
+	request := newActivityRequest(followActivityJSON)
+	client := streams.NewDefaultClient()
+
+	activity, err := ReceiveRequest(request, client,
+		WithValidators(stubValidator{validator.ResultInvalid}))
+
+	require.Error(t, err)
+	assert.True(t, activity.IsNil())
+}
+
+// TestReceiveRequest_BadJSON confirms a malformed or empty body is rejected as a 400 Bad Request
+// (a peer's junk POST is a client error), not a codeless error that surfaces as a generic 500.
+func TestReceiveRequest_BadJSON(t *testing.T) {
+
+	client := streams.NewDefaultClient()
+
+	check := func(name string, body string) {
+		t.Run(name, func(t *testing.T) {
+			request := newActivityRequest(body)
+
+			_, err := ReceiveRequest(request, client,
+				WithValidators(stubValidator{validator.ResultValid}))
+
+			require.Error(t, err)
+			assert.Equal(t, http.StatusBadRequest, derp.ErrorCode(err))
+		})
+	}
+
+	check("empty body", ``)
+	check("not json", `not json at all`)
+	check("truncated json", `{ this is not valid json `)
+	check("malformed json", `{"@#$%"}`)
+}
+
+// notAnObject lists request bodies that are valid JSON and are not an activity
+var notAnObject = map[string]string{
+	"String": `"https://example.com/activities/1"`,
+	"List":   `[{"type":"Delete","actor":"https://example.com/users/alice","object":"https://example.com/notes/1"}]`,
+	"Number": `7`,
+	"Null":   `null`,
+	"True":   `true`,
+}
+
+// TestReceiveRequest_NotAnObject confirms that a body that is not a JSON object is refused
+// as a 400 before anything is loaded, so that what is validated is what is handled
+func TestReceiveRequest_NotAnObject(t *testing.T) {
+
+	for name, body := range notAnObject {
+		t.Run(name, func(t *testing.T) {
+
+			client := &countingClient{}
+
+			// The default chain, whose DeletedObject validator reads the activity
+			activity, err := ReceiveRequest(newActivityRequest(body), client)
+
+			require.Equal(t, http.StatusBadRequest, derp.ErrorCode(err))
+			require.True(t, activity.IsNil())
+			require.Empty(t, client.loaded, "an unauthenticated body must not choose a URL to load")
+		})
+	}
+}
+
+// TestReceiveRequest_BodyTooLarge confirms that a body over the limit is the sender's
+// mistake, and answers 413
+func TestReceiveRequest_BodyTooLarge(t *testing.T) {
+
+	activity, err := ReceiveRequest(newActivityRequest(followActivityJSON), streams.NewNilClient(),
+		WithValidators(stubValidator{validator.ResultValid}), WithMaxBodySize(16))
+
+	require.Equal(t, http.StatusRequestEntityTooLarge, derp.ErrorCode(err))
+	require.True(t, activity.IsNil())
+}
+
+// TestReceiveRequest_UnauthorizedNamesTheActivity confirms that the 401 names the activity by
+// its id and actor, and reports none of its body
+func TestReceiveRequest_UnauthorizedNamesTheActivity(t *testing.T) {
+
+	const body = `{"id":"https://example.com/activities/1","type":"Create","actor":"https://example.com/users/alice","bto":["https://example.com/users/SECRET-BTO"],"object":{"type":"Note","content":"BODY-MARKER"}}`
+
+	_, err := ReceiveRequest(newActivityRequest(body), streams.NewNilClient(),
+		WithValidators(stubValidator{validator.ResultInvalid}))
+
+	require.Equal(t, http.StatusUnauthorized, derp.ErrorCode(err))
+
+	reported := errorText(t, err)
+	require.NotContains(t, reported, "BODY-MARKER")
+	require.NotContains(t, reported, "SECRET-BTO")
+	require.Equal(t, []any{"https://example.com/activities/1", "https://example.com/users/alice"}, derp.Details(err))
+}
+
+/******************************************
+ * ReceiveAndHandle -- the combined path
+ ******************************************/
+
+// TestReceiveAndHandle confirms the end-to-end path: parse + validate + route to
+// the matching handler.
+func TestReceiveAndHandle(t *testing.T) {
+
+	router := New[*capture]()
+	router.Add(vocab.ActivityTypeFollow, vocab.Any, handler("follow"))
+
+	request := newActivityRequest(followActivityJSON)
+	client := streams.NewDefaultClient()
+
+	context := &capture{}
+	err := router.ReceiveAndHandle(context, request, client,
+		WithValidators(stubValidator{validator.ResultValid}))
+
+	require.NoError(t, err)
+	assert.Equal(t, "follow", context.hit)
+}
+
+// TestReceiveAndHandle_HandlerError confirms an error from the matched handler
+// is propagated back through ReceiveAndHandle.
+func TestReceiveAndHandle_HandlerError(t *testing.T) {
+
+	sentinel := stubError("handler exploded")
+
+	router := New[*capture]()
+	router.Add(vocab.ActivityTypeFollow, vocab.Any,
+		func(_ *capture, _ streams.Document) error {
+			return sentinel
+		})
+
+	request := newActivityRequest(followActivityJSON)
+	client := streams.NewDefaultClient()
+
+	err := router.ReceiveAndHandle(&capture{}, request, client,
+		WithValidators(stubValidator{validator.ResultValid}))
+
+	require.Error(t, err, "a handler error must propagate out of ReceiveAndHandle")
+}
+
+// TestReceiveAndHandle_ValidationError confirms a validation failure aborts
+// before any handler runs.
+func TestReceiveAndHandle_ValidationError(t *testing.T) {
+
+	router := New[*capture]()
+	router.Add(vocab.ActivityTypeFollow, vocab.Any, handler("follow"))
+
+	request := newActivityRequest(followActivityJSON)
+	client := streams.NewDefaultClient()
+
+	context := &capture{}
+	err := router.ReceiveAndHandle(context, request, client,
+		WithValidators(stubValidator{validator.ResultInvalid}))
+
+	require.Error(t, err)
+	assert.Equal(t, "", context.hit, "no handler should run when validation fails")
+}
+
+/******************************************
+ * Test Helpers
+ ******************************************/
+
+// newActivityRequest builds a POST request whose body is the given JSON activity.
+func newActivityRequest(body string) *http.Request {
+	request := httptest.NewRequest(http.MethodPost, "https://example.com/inbox", strings.NewReader(body))
+	request.Header.Set("Content-Type", vocab.ContentTypeActivityPub)
+	return request
+}
+
+// countingClient is a streams.Client that answers every load with a Delete, and records each URL
+type countingClient struct {
+	loaded []string
+}
+
+// Load records the URL, and returns an activity that the DeletedObject validator would read
+func (client *countingClient) Load(url string, _ ...any) (streams.Document, error) {
+
+	client.loaded = append(client.loaded, url)
+
+	return streams.NewDocument(map[string]any{
+		"id":     url,
+		"type":   vocab.ActivityTypeDelete,
+		"actor":  "https://example.com/users/alice",
+		"object": "https://example.com/notes/1",
+	}, streams.WithClient(client)), nil
+}
+
+// Save implements the streams.Client interface, and stores nothing
+func (client *countingClient) Save(streams.Document) error { return nil }
+
+// Delete implements the streams.Client interface, and removes nothing
+func (client *countingClient) Delete(string) error { return nil }
+
+// SetRootClient implements the streams.Client interface, and keeps no root
+func (client *countingClient) SetRootClient(streams.Client) {}
+
+// errorText returns every form in which a reporter writes an error: its message, its JSON,
+// and the details of each error in its chain
+func errorText(t testing.TB, err error) string {
+
+	t.Helper()
+
+	encoded, marshalErr := json.Marshal(err)
+	require.NoError(t, marshalErr)
+
+	result := err.Error() + "\n" + string(encoded)
+
+	for inner := err; inner != nil; inner = errors.Unwrap(inner) {
+		result += "\n" + fmt.Sprintf("%+v", derp.Details(inner))
+	}
+
+	return result
+}
+
+// stubError is a minimal error type for tests.
+type stubError string
+
+// Error returns the error's text
+func (e stubError) Error() string { return string(e) }

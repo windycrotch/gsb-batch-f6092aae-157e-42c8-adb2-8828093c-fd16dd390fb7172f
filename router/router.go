@@ -1,0 +1,128 @@
+package router
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+
+	"github.com/benpate/derp"
+	"github.com/benpate/hannibal/property"
+	"github.com/benpate/hannibal/streams"
+	"github.com/benpate/hannibal/vocab"
+	"github.com/rs/zerolog/log"
+)
+
+// Router is a simple object that routes incoming ActivityPub activities to the appropriate handler
+type Router[T any] struct {
+	routes map[string]RouteHandler[T]
+}
+
+// New creates a new Router object
+func New[T any]() Router[T] {
+	result := Router[T]{
+		routes: make(map[string]RouteHandler[T]),
+	}
+
+	return result
+}
+
+// Add puts a new route to the router.  You can use "*" as a wildcard for
+// either the activityType or objectType. The Handler method tries to match
+// handlers from most specific to least specific.
+// activity/object
+// activity/*
+// */object
+// */*
+//
+// For performance reasons, this function is not thread-safe.
+// So, you should add all routes before starting the server, for
+// instance, in your app's `init` functions.
+func (router *Router[T]) Add(activityType string, objectType string, routeHandler RouteHandler[T]) {
+	router.routes[activityType+"/"+objectType] = routeHandler
+}
+
+// ReceiveAndHandle reads an incoming HTTP request, parses the ActivityPub activity,
+// and routes it to the appropriate handler.  This is the easiest way to use the Router.
+func (router *Router[T]) ReceiveAndHandle(context T, request *http.Request, client streams.Client, options ...Option) error {
+
+	const location = "hannibal.router.ReceiveAndHandle"
+
+	// Receive the activity from the request (with optional options)
+	activity, err := ReceiveRequest(request, client, options...)
+
+	if err != nil {
+		return derp.Wrap(err, location, "Unable to receive ActivityPub request")
+	}
+
+	// Route the activity to the appropriate handlers (based on activityType and objectType)
+	if err := router.Handle(context, activity); err != nil {
+		return derp.Wrap(err, location, "Unable to handle ActivityPub request")
+	}
+
+	// Success.
+	return nil
+}
+
+// Handle takes an ActivityPub activity and routes it to the appropriate handler
+func (router *Router[T]) Handle(context T, activity streams.Document) error {
+
+	activityType := activity.Type()
+
+	// If this is a Document (not an Activity) then wrap it in
+	// an implicit "Create" activity before routing.
+	if activity.IsObject() {
+
+		newValue := property.Map{
+			vocab.AtContext:      activity.AtContext(),
+			vocab.PropertyID:     activity.ID(),
+			vocab.PropertyActor:  activity.Actor().ID(),
+			vocab.PropertyType:   vocab.ActivityTypeCreate,
+			vocab.PropertyObject: activity.Value(),
+		}
+
+		activity.SetValue(newValue)
+		activityType = vocab.ActivityTypeCreate
+	}
+
+	// Resolve the object AFTER any implicit-Create wrapping, so that object-type
+	// routing (e.g. Create/Note) sees the real wrapped object rather than the
+	// pre-wrap value.
+	activityObject := activity.Object().LoadLink()
+
+	// Log all incoming activity... except delete messages because Mastodon is way too chatty
+	if canDebug() && (activityType != vocab.ActivityTypeDelete) {
+		log.Debug().Str("activity", activityType).Str("type", activityObject.Type()).Msg("Hannibal Router: Handle Message")
+
+		if canTrace() {
+			marshalled, _ := json.MarshalIndent(activity.Value(), "", "  ")
+			fmt.Println(string(marshalled))
+		}
+	}
+
+	// Loop through all object Type values (though there's usually just one) to find a matching route
+	for _, objectType := range activityObject.Types() {
+
+		if routeHandler, ok := router.routes[activityType+"/"+objectType]; ok {
+			log.Trace().Str("type", activityType+"/"+objectType).Msg("Hannibal Router: route matched.")
+			return routeHandler(context, activity)
+		}
+
+		if routeHandler, ok := router.routes[vocab.Any+"/"+objectType]; ok {
+			log.Trace().Str("type", "*/"+objectType).Msg("Hannibal Router: route matched.")
+			return routeHandler(context, activity)
+		}
+	}
+
+	if routeHandler, ok := router.routes[activityType+"/"+vocab.Any]; ok {
+		log.Trace().Str("type", activityType+"/*").Msg("Hannibal Router: route matched.")
+		return routeHandler(context, activity)
+	}
+
+	if routeHandler, ok := router.routes[vocab.Any+"/"+vocab.Any]; ok {
+		log.Trace().Str("type", "*/*").Msg("Hannibal Router: route matched.")
+		return routeHandler(context, activity)
+	}
+
+	log.Trace().Str("activity", activity.Type()).Str("object", activityObject.Type()).Msg("No match found for activity")
+	return nil
+}
