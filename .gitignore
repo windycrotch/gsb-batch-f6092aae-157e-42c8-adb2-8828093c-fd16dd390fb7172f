@@ -1,0 +1,14 @@
+*.out
+*.test
+*.xml
+*.swp
+.idea/
+*.iml
+*.cov
+*.html
+.tmp/
+.gen/
+/vendor
+/storagetapper
+types/format_gen*.go
+.DS_Store
