@@ -1,0 +1,16 @@
+certifi
+chardet
+click
+flask==2.0.1
+gunicorn
+idna
+itsdangerous
+Jinja2
+MarkupSafe
+requests
+urllib3
+werkzeug
+netaddr
+tinydb
+tinyrecord
+setuptools==65.5.1 # not directly required, pinned by Snyk to avoid a vulnerability

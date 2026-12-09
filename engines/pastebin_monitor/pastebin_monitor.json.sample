@@ -1,0 +1,21 @@
+{
+    "name": "PastebinMonitor",
+    "version": "1.4.19",
+    "description": "PastebinMonitor PatrOwl engine to crawl pastebin with or without API key with a proxy list.",
+    "allowed_asset_types": [
+        "fqdn",
+        "ip",
+        "domain"
+    ],
+    "options": {
+        "ProxyEnabled": false,
+        "ThreadsNumber": {
+            "type": "required",
+            "value": 3
+        },
+        "ApiKey": {
+            "type": "optional",
+            "value": ""
+        }
+    }
+}

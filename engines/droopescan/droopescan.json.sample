@@ -1,0 +1,11 @@
+{
+	"name": "droopescan",
+	"version": "1.4.29",
+	"description": "CMS Scanner",
+	"allowed_asset_types": ["url"],
+	"options": {
+		"hosts": { "type": "required" },
+		"cms": { "type": "required" },
+		"search_vulns": { "type": "optional", "value": false }
+	}
+}

@@ -1,0 +1,5 @@
+certstream==1.12
+flask==2.0.1
+gunicorn
+PatrowlEnginesUtils>=1.0.1
+wheel

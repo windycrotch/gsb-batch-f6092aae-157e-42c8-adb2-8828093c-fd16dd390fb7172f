@@ -1,0 +1,17 @@
+certifi
+chardet
+click
+flask==2.0.1
+gunicorn
+idna
+itsdangerous
+Jinja2
+MarkupSafe
+requests
+urllib3
+werkzeug
+netaddr
+PatrowlEnginesUtils>=1.0.1
+psutil
+droopescan==1.45.1
+patrowlhears4py==1.2.0

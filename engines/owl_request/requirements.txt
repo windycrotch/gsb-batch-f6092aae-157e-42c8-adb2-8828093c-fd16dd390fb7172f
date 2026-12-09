@@ -1,0 +1,14 @@
+certifi
+chardet
+click
+flask==2.0.1
+gunicorn
+idna
+itsdangerous
+Jinja2
+MarkupSafe
+requests
+urllib3
+werkzeug
+PatrowlEnginesUtils>=1.0.1
+pythonping

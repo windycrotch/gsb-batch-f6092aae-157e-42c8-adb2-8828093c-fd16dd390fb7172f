@@ -1,0 +1,6 @@
+flask==2.0.1
+gunicorn
+PatrowlEnginesUtils>=1.0.1
+psutil
+requests
+wheel

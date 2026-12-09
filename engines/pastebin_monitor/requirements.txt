@@ -1,0 +1,15 @@
+beautifulsoup4
+certifi
+chardet
+Click
+Flask==2.0.1
+gunicorn
+idna
+itsdangerous
+Jinja2
+MarkupSafe
+PatrowlEnginesUtils>=1.0.1
+requests
+soupsieve
+urllib3
+Werkzeug
