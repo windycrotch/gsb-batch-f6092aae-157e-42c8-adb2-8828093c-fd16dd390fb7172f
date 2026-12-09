@@ -132,6 +132,12 @@ The subscription is remembered between polls, as Telegram remembers it for the t
 
 A message the person sends gets a `bot_command` entity when its text starts with a command (`/start`, `/help@tgfake_bot`), and a `mention` entity when `mention` asked for the bot's `@username` in front of it. With `mention` the text starts with the mention, so it carries no `bot_command` entity. Entity offsets and lengths are counted in UTF-16 code units, as Telegram counts them.
 
+## Webhook delivery
+
+With a webhook registered, every queued update is POSTed to the registered URL, oldest first, one request at a time. Any 2xx status acknowledges the update and removes it from the backlog; a non-2xx status, a timeout or a connection failure leaves the same update at the head and retries it with an increasing pause (100 ms, 200 ms, 400 ms, then doubling, capped at 2 s) until it is acknowledged or the webhook is replaced. The retry streak is scoped to the webhook generation, so a `setWebhook` with a new URL or a `deleteWebhook` cancels the retry wait and the request still in flight for the old address: the new address starts from the backlog head in order, and the old address gets no further requests. A 2xx whose optional reply body cannot be read still counts as acknowledgement, because the status is the acceptance signal.
+
+`getWebhookInfo` reports `pending_update_count` as the live backlog length, including the head update currently being retried. `last_error_date` and `last_error_message` describe the most recent failed attempt of the current webhook generation: they appear after a failure and are cleared once a delivery succeeds. `deleteWebhook` stops delivery without clearing the queue unless `drop_pending_updates` is set, so the retained backlog stays visible in `getWebhookInfo` and is delivered to a later webhook. `Server.Close` cancels in-flight delivery and waits for the single delivery goroutine to exit.
+
 ## Chats and messages
 
 A chat comes into being the first time either side writes to it. A positive id is a private chat and a negative id a group, unless the person's first message named another type. Message ids are numbered per chat from 1. A private chat the bot writes to before the person does carries no `first_name` or `username` until the person writes.

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/EvilFreelancer/tgfake/pkg/botapi"
 	"github.com/EvilFreelancer/tgfake/pkg/webapp"
 )
 
@@ -139,13 +140,52 @@ func (s *Server) webhookInfo(w http.ResponseWriter, method string, params url.Va
 	s.writeResult(w, method, params, info)
 }
 
+// webhookRetryBase is the pause after the first failed delivery of an update;
+// every further failure doubles it up to webhookRetryMax. A receiver that keeps
+// refusing requests is probed a few times per second at most early on and then
+// once every couple of seconds, so a fast-failing endpoint can never spin the
+// delivery loop or burn CPU.
+const (
+	webhookRetryBase = 100 * time.Millisecond
+	webhookRetryMax  = 2 * time.Second
+)
+
+// webhookRetryDelay is the increasing pause before the next attempt of an
+// update that has already failed failures times (failures counts the attempts
+// already made).
+func webhookRetryDelay(failures int) time.Duration {
+	if failures < 1 {
+		failures = 1
+	}
+	shift := min(failures-1, 10)
+	return min(webhookRetryBase*time.Duration(1<<shift), webhookRetryMax)
+}
+
+// deliverWebhooks is the single delivery goroutine for the server. The queue is
+// strict head-of-line: s.pending[0] is the oldest undelivered update and stays
+// there until a receiver answers 2xx. A failed head is retried with growing
+// delays; the retry streak is scoped to the webhook generation (version) and
+// update id, so a new setWebhook/deleteWebhook supersedes it at once and the
+// current state starts again from the backlog head.
 func (s *Server) deliverWebhooks() {
 	defer close(s.webhookDone)
+
+	var (
+		streakGen int // webhook version the streak below belongs to
+		streakID  int // update id the streak below belongs to
+		failures  int // failed attempts already made for streakID in streakGen
+	)
+	resetStreak := func() {
+		streakGen, streakID, failures = 0, 0, 0
+	}
+
 	for {
 		s.mu.Lock()
-		state, wake := s.webhook, s.wake
+		state := s.webhook
 		if state.url == "" || len(s.pending) == 0 {
+			wake := s.wake
 			s.mu.Unlock()
+			resetStreak()
 			select {
 			case <-wake:
 				continue
@@ -154,59 +194,120 @@ func (s *Server) deliverWebhooks() {
 			}
 		}
 		update := s.pending[0]
-		body, _ := json.Marshal(update)
 		s.mu.Unlock()
-		req, err := http.NewRequestWithContext(state.ctx, http.MethodPost, state.url, bytes.NewReader(body))
-		var responseBody []byte
-		if err == nil {
-			req.Header.Set("Content-Type", "application/json")
-			if state.secret != "" {
-				req.Header.Set("X-Telegram-Bot-Api-Secret-Token", state.secret)
-			}
-			var response *http.Response
-			response, err = state.client.Do(req)
-			if err == nil {
-				responseBody, err = io.ReadAll(io.LimitReader(response.Body, 4<<20))
-				_ = response.Body.Close()
-				if response.StatusCode < 200 || response.StatusCode >= 300 {
-					err = fmt.Errorf("Wrong response from the webhook: %d %s", response.StatusCode, http.StatusText(response.StatusCode)) //nolint:staticcheck // Telegram's diagnostic starts with a capital letter.
-				}
-			}
+
+		if state.version != streakGen || update.UpdateID != streakID {
+			streakGen, streakID, failures = state.version, update.UpdateID, 0
 		}
+
+		body, _ := json.Marshal(update)
+		responseBody, err := s.postWebhook(state, body)
+
 		s.mu.Lock()
 		current := s.webhook.version == state.version
-		if current {
-			if err == nil {
-				for i, queued := range s.pending {
-					if queued.UpdateID == update.UpdateID {
-						s.pending = append(s.pending[:i], s.pending[i+1:]...)
-						break
-					}
-				}
-			} else if state.ctx.Err() == nil {
-				s.webhook.lastErrorDate, s.webhook.lastError = s.now().Unix(), err.Error()
+		switch {
+		case err == nil:
+			// A 2xx is definitive acceptance. Remove the update from the shared
+			// backlog exactly once, by id, even if the webhook was replaced while
+			// the call was in flight: a confirmed delivery is never posted again,
+			// and the next queued update becomes the new address's head.
+			s.dropUpdateLocked(update.UpdateID)
+			if current {
+				// The recovered state owns the info view: the error of this
+				// generation is stale once its update got through.
+				s.webhook.lastErrorDate = 0
+				s.webhook.lastError = ""
 			}
+		case current && state.ctx.Err() == nil && !s.closed():
+			// Only a failure of the generation still current is reported on
+			// getWebhookInfo; a cancellation belongs to a replaced/deleted or
+			// closing state and must not taint the new one.
+			failures++
+			s.webhook.lastErrorDate = s.now().Unix()
+			s.webhook.lastError = err.Error()
 		}
 		s.mu.Unlock()
+
 		if s.closed() {
 			return
 		}
-		if err == nil && current {
-			s.webhookReply(state.ctx, state.token, responseBody)
+		if err == nil {
+			if current {
+				// A receiver may answer with a Bot API call (webhook reply).
+				s.webhookReply(state.ctx, state.token, responseBody)
+			}
+			resetStreak()
 			continue
 		}
-		if !current {
+		if !current || state.ctx.Err() != nil {
+			// Superseded by a new setWebhook/deleteWebhook, or cancelled for
+			// shutdown: serve the current state from the head immediately,
+			// without carrying the old pause over.
+			resetStreak()
 			continue
 		}
-		timer := time.NewTimer(time.Second)
+
+		timer := time.NewTimer(webhookRetryDelay(failures))
 		select {
 		case <-timer.C:
 		case <-state.ctx.Done():
+			timer.Stop()
+			resetStreak()
+			continue
 		case <-s.closing:
 			timer.Stop()
 			return
 		}
 		timer.Stop()
+	}
+}
+
+// postWebhook performs one POST of an update to the webhook and returns the
+// response body. A transport error, a timeout or a non-2xx status is a delivery
+// failure with a Telegram-style diagnostic.
+func (s *Server) postWebhook(state webhookState, body []byte) ([]byte, error) {
+	req, err := http.NewRequestWithContext(state.ctx, http.MethodPost, state.url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if state.secret != "" {
+		req.Header.Set("X-Telegram-Bot-Api-Secret-Token", state.secret)
+	}
+	response, err := state.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4<<20))
+		return nil, fmt.Errorf("Wrong response from the webhook: %d %s", response.StatusCode, http.StatusText(response.StatusCode)) //nolint:staticcheck // Telegram's diagnostic starts with a capital letter.
+	}
+	responseBody, readErr := io.ReadAll(io.LimitReader(response.Body, 4<<20))
+	if readErr != nil {
+		// The receiver already answered 2xx, which is the acceptance signal
+		// for a webhook delivery; the body is only an optional bot reply. A
+		// body-read abort is typically the generation context being cancelled
+		// by a concurrent switch or Close, and treating it as a failure would
+		// redeliver an update the receiver has already accepted.
+		return nil, nil
+	}
+	return responseBody, nil
+}
+
+// dropUpdateLocked removes the queued update with the given id. While a webhook
+// is active the delivery goroutine is the only remover, but removal by id stays
+// correct if Reset or drop_pending_updates replaced the queue first.
+// Caller holds s.mu.
+func (s *Server) dropUpdateLocked(id int) {
+	for i, queued := range s.pending {
+		if queued.UpdateID != id {
+			continue
+		}
+		copy(s.pending[i:], s.pending[i+1:])
+		s.pending[len(s.pending)-1] = botapi.Update{}
+		s.pending = s.pending[:len(s.pending)-1]
+		return
 	}
 }
 

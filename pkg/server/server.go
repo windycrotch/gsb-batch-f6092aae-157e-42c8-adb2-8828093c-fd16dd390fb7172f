@@ -225,6 +225,8 @@ func (s *Server) Handler() http.Handler {
 
 // Close releases every getUpdates request held open, so an http server in
 // front of the fake can shut down without waiting for a poll to time out.
+// It also cancels any webhook delivery in flight and waits for the delivery
+// goroutine to exit, then releases the webhook client's idle connections.
 // Call it before httptest.Server.Close.
 func (s *Server) Close() {
 	s.closeOnce.Do(func() {
@@ -234,8 +236,20 @@ func (s *Server) Close() {
 		if s.webhook.cancel != nil {
 			s.webhook.cancel()
 		}
+		client := s.webhook.client
 		s.mu.Unlock()
 		<-s.webhookDone
+		if client != nil {
+			transport := client.Transport
+			if transport == nil {
+				// A client built without an explicit Transport uses the shared
+				// default transport; release its idle webhook connections too.
+				transport = http.DefaultTransport
+			}
+			if httpTransport, ok := transport.(*http.Transport); ok {
+				httpTransport.CloseIdleConnections()
+			}
+		}
 	})
 }
 
