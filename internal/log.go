@@ -6,7 +6,9 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-var log *logrus.Logger
+// log defaults to the standard logger so handler code is safe even before
+// NewDefaultLogger runs (e.g. in tests that construct a Server directly).
+var log *logrus.Logger = logrus.StandardLogger()
 
 // NewDefaultLogger creates a new logger based on the current configuration
 func NewDefaultLogger() *logrus.Logger {

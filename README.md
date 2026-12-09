@@ -111,6 +111,7 @@ Application Options:
   --product                                             Identity of this service to send to Plex in X-Plex-Product header [$PRODUCT]
   --client-identifier                                   Client identifier of this service to send to Plex in X-Plex-Client-Identifier header [$CLIENT_IDENTIFIER]
   --server-identifier                                   Identifier for the server that users must be members of to successfully authenticate [$SERVER_IDENTIFIER]
+  --plex-base-url=                                      Base URL of the Plex API (default: https://plex.tv; mainly for testing against a mock) [$PLEX_BASE_URL]
 
 Help Options:
   -h, --help                                            Show this help message
@@ -414,7 +415,14 @@ The service provides an endpoint to clear a users session and "log them out". Th
 
 You can use the `logout-redirect` config option to redirect users to another URL following logout (note: the user will not have a valid auth cookie after being logged out).
 
-Note: This only clears the auth cookie from the users browser and as this service is stateless, it does not invalidate the cookie against future use. So if the cookie was recorded, for example, it could continue to be used for the duration of the cookie lifetime.
+Logout is enforced server-side. The gateway keeps an in-memory registry of login flows and issued sessions:
+
+- Each Plex login flow (identified by its pin/CSRF state) is consumed exactly once. Concurrent callbacks for the same flow have exactly one winner; duplicate callbacks receive an explicit `409 Conflict` and never overwrite a session.
+- When several tabs initiate logins for the same browser concurrently, only the first successful callback commits a session for that browser (correlated via a per-browser `_forward_auth_bid` cookie, falling back to site+user when absent). Losing callbacks are rejected with `409 Conflict` and do not set an auth cookie, so the first-completed session is the one that survives.
+- A callback that fails at token exchange, user lookup or server-membership check records no session and sets no auth cookie; a subsequent login (new flow, or retry of the recovered flow) completes normally.
+- Calling `/logout` revokes the presented auth cookie token and every session previously issued to that browser. Even if the old cookie value was saved and is replayed within its lifetime, the authentication endpoint rejects it with `401`. Revocation state is held in memory with TTL and capacity bounds, and is reset on process restart (the signed cookie itself remains valid until its expiry in that case).
+
+The registry is bounded (flow/session/revocation maps with size caps and a periodic sweeper) so sustained authentication traffic does not accumulate per-request state.
 
 # To-do
 

@@ -42,6 +42,7 @@ type Config struct {
 	Product                string               `long:"product" env:"PRODUCT" default:"traefik-forward-auth-plex-sso" description:"Identity of this service to send to Plex in X-Plex-Product header"`
 	ClientIdentifierString string               `long:"client-identifier" env:"CLIENT_IDENTIFIER" description:"Client identifier of this service to send to Plex in X-Plex-Client-Identifier header" json:"-"`
 	ServerIdentifier       string               `long:"server-identifier" env:"SERVER_IDENTIFIER" description:"Identifier for the server that users must be members of to successfully authenticate"`
+	PlexBaseURL            string               `long:"plex-base-url" env:"PLEX_BASE_URL" default:"https://plex.tv" description:"Base URL of the Plex API (override for testing with a mock Plex server)"`
 
 	Rules map[string]*Rule `long:"rule.<name>.<param>" description:"Rule definitions, param can be: \"action\" or \"rule\""`
 
