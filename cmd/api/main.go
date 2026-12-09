@@ -3,6 +3,7 @@ package main
 import (
 	"blaze/internal/api"
 	"net/http"
+	"os"
 
 	"github.com/rs/zerolog/log"
 )
@@ -10,8 +11,14 @@ import (
 func main() {
 	router := api.InitService()
 
-	log.Info().Msg("Server started at http://localhost:3000")
-	err := http.ListenAndServe("0.0.0.0:3000", router)
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "3000"
+	}
+	addr := "0.0.0.0:" + port
+
+	log.Info().Msgf("Server started at http://localhost:%s", port)
+	err := http.ListenAndServe(addr, router)
 	if err != nil {
 		log.Fatal().Msgf("Could not start http server: %v\n", err)
 	}

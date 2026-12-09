@@ -19,7 +19,19 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// InitService builds the fully wired HTTP handler. The database handle is
+// owned by the process for the lifetime of the server; tests that need to
+// release the SQLite file (for example to reopen it) can use
+// InitServiceWithDB.
 func InitService() http.Handler {
+	handler, _ := InitServiceWithDB()
+	return handler
+}
+
+// InitServiceWithDB builds the HTTP handler and returns the underlying
+// database handle so callers can close it during graceful shutdown or test
+// cleanup.
+func InitServiceWithDB() (http.Handler, *sql.DB) {
 	util.InitLogger()
 	env := InitEnv()
 	router := chi.NewRouter()
@@ -30,10 +42,16 @@ func InitService() http.Handler {
 	router.Use(httpx.LoggerMiddleware)
 	router.NotFound(httpx.NotFoundHandler)
 
-	dbClient, err := sql.Open("sqlite3", env.DatabaseUrl)
+	dbClient, err := sql.Open("sqlite3", SQLiteDSN(env.DatabaseUrl))
 	if err != nil {
 		log.Fatal().Err(err).Msg("could not connect to database")
 	}
+
+	// Keep a small warm pool; every storage operation releases its rows and
+	// connections (the batch path pins one connection and always commits
+	// or rolls back), so pool size stays bounded and memory does not grow
+	// with request count.
+	dbClient.SetMaxIdleConns(8)
 
 	db.RunMigrations(dbClient)
 
@@ -42,11 +60,13 @@ func InitService() http.Handler {
 	todoService := services.NewTodoService(todoDb)
 
 	routers.MountTodoRoutes(router, serviceErrorMap, todoService)
+	routers.MountTodoBatchRoutes(router, serviceErrorMap, todoService)
 
-	return router
+	return router, dbClient
 }
 
 var serviceErrorMap = map[error]httpx.ApiError{
 	httpx.ErrInvalidBody:   httpx.ErrBadRequest,
 	domain.ErrTodoNotFound: httpx.ErrNotFound,
+	domain.ErrInvalidBatch: httpx.ErrBadRequest,
 }

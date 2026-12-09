@@ -5,12 +5,21 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 
 	"github.com/jmoiron/sqlx"
 )
 
 type TodoStorage struct {
 	db *sqlx.DB
+
+	// writeMu serializes mutating operations (batch transition and delete)
+	// inside this process. SQLite is a single-writer database; holding this
+	// lock across the whole check-and-write transaction makes concurrent
+	// batches and deletes linearizable without SQLITE_BUSY errors. The
+	// batch transaction itself also uses BEGIN IMMEDIATE so the guarantee
+	// holds across separate processes/connections as well.
+	writeMu sync.Mutex
 }
 
 func NewTodoStorage(db *sql.DB) *TodoStorage {
@@ -19,7 +28,7 @@ func NewTodoStorage(db *sql.DB) *TodoStorage {
 }
 
 func (s *TodoStorage) GetTodos(ctx context.Context) ([]models.Todo, error) {
-	query := `SELECT id, title, completed FROM todos`
+	query := `SELECT id, title, completed, version FROM todos ORDER BY rowid`
 
 	todos := []models.Todo{}
 	err := s.db.SelectContext(ctx, &todos, query)
@@ -31,7 +40,7 @@ func (s *TodoStorage) GetTodos(ctx context.Context) ([]models.Todo, error) {
 
 func (s *TodoStorage) GetTodoById(ctx context.Context, id string) (models.Todo, error) {
 	query := `
-		SELECT id, title, completed 
+		SELECT id, title, completed, version
 		FROM todos WHERE id = ?
 	`
 
@@ -60,15 +69,31 @@ func (s *TodoStorage) CreateTodo(ctx context.Context, newTodo models.Todo) error
 }
 
 func (s *TodoStorage) UpdateTodoStatus(ctx context.Context, id string, completed bool) error {
-	query := `UPDATE todos SET completed = ? WHERE id = ?`
+	query := `UPDATE todos SET completed = ?, version = version + 1 WHERE id = ? AND completed <> ?`
 
-	_, err := s.db.ExecContext(ctx, query, completed, id)
+	_, err := s.db.ExecContext(ctx, query, completed, id, completed)
 	return err
 }
 
+// DeleteTodoById removes a single todo. It returns ErrTodoNotFound when no
+// row matches the id, so callers can map the outcome to HTTP 404.
 func (s *TodoStorage) DeleteTodoById(ctx context.Context, id string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	query := `DELETE FROM todos WHERE id = ?`
 
-	_, err := s.db.ExecContext(ctx, query, id)
-	return err
+	result, err := s.db.ExecContext(ctx, query, id)
+	if err != nil {
+		return err
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrTodoNotFound
+	}
+	return nil
 }

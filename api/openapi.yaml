@@ -40,6 +40,72 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Todo"
+  /todos/batch:
+    post:
+      tags:
+        - Todo
+      summary: Atomically transition multiple todos to one completion state
+      description: >
+        Submits a set of todo ids and a target completion state. The batch is
+        all-or-nothing: if any distinct id does not exist the whole request is
+        rejected with 404 and no row is modified. Duplicate ids are treated as
+        one entry. Entries already in the target state succeed without an
+        additional write. The response is the latest state of every distinct
+        requested todo, in first-occurrence order.
+      operationId: batchUpdateTodoStatus
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BatchTodoStatusRequest"
+            examples:
+              complete:
+                value:
+                  ids:
+                    - 3f0a1c2e-1111-4aaa-8bbb-000000000001
+                    - 3f0a1c2e-1111-4aaa-8bbb-000000000002
+                  completed: true
+      responses:
+        "200":
+          description: All distinct todos transitioned (or already in target state)
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Todo"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+  /todos/batch-status:
+    post:
+      tags:
+        - Todo
+      summary: Alias of POST /todos/batch
+      operationId: batchUpdateTodoStatusAlias
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BatchTodoStatusRequest"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Todo"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
   /todos/{id}:
     get:
       tags:
@@ -57,6 +123,22 @@ paths:
                 $ref: "#/components/schemas/Todo"
         "404":
           description: Not Found
+    delete:
+      tags:
+        - Todo
+      summary: Delete a single todo
+      description: >
+        Permanently removes the todo. A subsequent batch transition or GET for
+        the deleted id returns 404 and the row never reappears in list
+        queries.
+      operationId: deleteTodo
+      parameters:
+        - $ref: "#/components/parameters/id"
+      responses:
+        "204":
+          description: Deleted
+        "404":
+          $ref: "#/components/responses/NotFound"
 components:
   responses:
     NotFound:
@@ -125,7 +207,8 @@ components:
       in: path
       required: true
       schema:
-        type: integer
+        type: string
+        format: uuid
   schemas:
     Error:
       description: |
@@ -163,12 +246,33 @@ components:
       properties:
         title:
           type: string
+    BatchTodoStatusRequest:
+      type: object
+      description: >
+        A set of todo ids and the single target completion state applied to
+        every distinct id. Duplicate ids are de-duplicated. If any id does
+        not exist the whole request fails with 404 and nothing is changed.
+      required:
+        - ids
+        - completed
+      properties:
+        ids:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            format: uuid
+          description: Todo identifiers; duplicates are treated as one entry.
+        completed:
+          type: boolean
+          description: Target completion state. false un-marks todos.
     Todo:
       type: object
       required:
         - id
         - title
         - completed
+        - version
       properties:
         id:
           type: string
@@ -177,3 +281,9 @@ components:
           type: string
         completed:
           type: boolean
+        version:
+          type: integer
+          format: int64
+          description: >
+            Row revision counter, incremented only when a transition actually
+            changes the completion state.
