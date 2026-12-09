@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>netpulse — LAN speed test</title>
+<link rel="icon" type="image/png" href="data:image/png;base64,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">
+<style>
+  /* Colours per design/design.md (dark version): ink, paper, pulse red. */
+  :root {
+    --bg: #141414; --panel: #1e1d1a; --text: #f7f5f0; --dim: #9b968c;
+    --accent: #e8785f; --tile: #c2472f; --down: #58a6ff; --up: #d29922; --err: #f85149;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  body {
+    background: var(--bg); color: var(--text); min-height: 100vh;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    display: flex; flex-direction: column; align-items: center; padding: 24px 16px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; margin: 8px 0 2px; }
+  .brand svg { width: 40px; height: 40px; display: block; }
+  h1 { font-size: 20px; letter-spacing: 2px; margin: 0; }
+  h1 span { color: var(--accent); }
+  .sub { color: var(--dim); font-size: 12px; margin-bottom: 28px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; width: 100%; max-width: 720px; }
+  @media (max-width: 560px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border-radius: 10px; padding: 18px 16px; text-align: center; }
+  .card .label { color: var(--dim); font-size: 11px; text-transform: uppercase; letter-spacing: 1.5px; }
+  .card .value { font-size: 34px; font-weight: 700; margin: 8px 0 2px; min-height: 42px; }
+  .card .unit { color: var(--dim); font-size: 12px; }
+  .card.down .value { color: var(--down); } .card.up .value { color: var(--up); } .card.ping .value { color: var(--accent); }
+  #go {
+    margin: 28px 0 10px; padding: 12px 48px; font: inherit; font-size: 16px; font-weight: 700;
+    color: #f7f5f0; background: var(--tile); border: 0; border-radius: 999px; cursor: pointer;
+  }
+  #go:disabled { opacity: .45; cursor: wait; }
+  #bar { width: 100%; max-width: 720px; height: 4px; background: var(--panel); border-radius: 2px; overflow: hidden; }
+  #bar div { height: 100%; width: 0; background: var(--accent); transition: width .2s linear; }
+  #status { color: var(--dim); font-size: 12px; margin-top: 10px; min-height: 16px; }
+  #status.err { color: var(--err); }
+</style>
+</head>
+<body>
+  <div class="brand">
+    <!-- netpulse mark, dark variant (design/netpulse-mark-dark.svg); the empty
+         cell at row 3, col 3 is the dropped packet and always stays empty. -->
+    <svg viewBox="0 0 65.12 65.12" role="img" aria-label="netpulse mark" xmlns="http://www.w3.org/2000/svg">
+      <rect x="0.00" y="0.00" width="15.11" height="15.11" rx="2.83" fill="#4A4843"/>
+      <rect x="16.67" y="0.00" width="15.11" height="15.11" rx="2.83" fill="#E8785F"/>
+      <rect x="33.34" y="0.00" width="15.11" height="15.11" rx="2.83" fill="#4A4843"/>
+      <rect x="50.01" y="0.00" width="15.11" height="15.11" rx="2.83" fill="#4A4843"/>
+      <rect x="0.00" y="16.67" width="15.11" height="15.11" rx="2.83" fill="#E8785F"/>
+      <rect x="16.67" y="16.67" width="15.11" height="15.11" rx="2.83" fill="#4A4843"/>
+      <rect x="33.34" y="16.67" width="15.11" height="15.11" rx="2.83" fill="#E8785F"/>
+      <rect x="50.01" y="16.67" width="15.11" height="15.11" rx="2.83" fill="#4A4843"/>
+      <rect x="0.00" y="33.34" width="15.11" height="15.11" rx="2.83" fill="#4A4843"/>
+      <rect x="16.67" y="33.34" width="15.11" height="15.11" rx="2.83" fill="#4A4843"/>
+      <rect x="50.01" y="33.34" width="15.11" height="15.11" rx="2.83" fill="#E8785F"/>
+      <rect x="0.00" y="50.01" width="15.11" height="15.11" rx="2.83" fill="#4A4843"/>
+      <rect x="16.67" y="50.01" width="15.11" height="15.11" rx="2.83" fill="#4A4843"/>
+      <rect x="33.34" y="50.01" width="15.11" height="15.11" rx="2.83" fill="#4A4843"/>
+      <rect x="50.01" y="50.01" width="15.11" height="15.11" rx="2.83" fill="#4A4843"/>
+    </svg>
+    <h1>net<span>pulse</span></h1>
+  </div>
+  <div class="sub">LAN speed test &mdash; served from this network, no internet used</div>
+
+  <div class="grid">
+    <div class="card down"><div class="label">Download</div><div class="value" id="down">&ndash;</div><div class="unit">Mbps</div></div>
+    <div class="card up"><div class="label">Upload</div><div class="value" id="up">&ndash;</div><div class="unit">Mbps</div></div>
+    <div class="card ping"><div class="label">Ping / Jitter</div><div class="value" id="ping">&ndash;</div><div class="unit">ms</div></div>
+  </div>
+
+  <button id="go">START</button>
+  <div id="bar"><div></div></div>
+  <div id="status"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const fmt = mbps => mbps >= 100 ? Math.round(mbps) : mbps.toFixed(1);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+const PING_COUNT = 10;
+const DOWN_SECS = 8, UP_SECS = 8, STREAMS = 3;
+const DOWN_BYTES = 50 * 1024 * 1024, UP_BYTES = 16 * 1024 * 1024;
+
+function setStatus(msg, isErr) {
+  const el = $("status");
+  el.textContent = msg;
+  el.className = isErr ? "err" : "";
+}
+function setBar(frac) { $("bar").firstElementChild.style.width = (frac * 100) + "%"; }
+
+async function pingTest() {
+  const samples = [];
+  for (let i = 0; i <= PING_COUNT; i++) {
+    const t0 = performance.now();
+    await fetch("/ping", { cache: "no-store" });
+    const rtt = performance.now() - t0;
+    if (i > 0) samples.push(rtt); // first request pays connection setup
+    setBar(i / PING_COUNT * 0.15);
+  }
+  samples.sort((a, b) => a - b);
+  const median = samples[Math.floor(samples.length / 2)];
+  let jitter = 0;
+  for (let i = 1; i < samples.length; i++) jitter += Math.abs(samples[i] - samples[i - 1]);
+  jitter /= Math.max(1, samples.length - 1);
+  return { median, jitter };
+}
+
+// Shared byte counter sampled on an interval; skips the first second as warm-up.
+function makeMeter(el, secs, barFrom, barTo) {
+  let bytes = 0, samples = [];
+  const t0 = performance.now();
+  const timer = setInterval(() => {
+    const elapsed = (performance.now() - t0) / 1000;
+    const mbps = bytes * 8 / 1e6 / Math.max(elapsed, 0.001);
+    if (elapsed > 1) samples.push(mbps);
+    el.textContent = fmt(mbps);
+    setBar(barFrom + Math.min(1, elapsed / secs) * (barTo - barFrom));
+  }, 200);
+  return {
+    add: n => { bytes += n; },
+    stop: () => {
+      clearInterval(timer);
+      const final = samples.length ? samples[samples.length - 1] : 0;
+      el.textContent = fmt(final);
+      return final;
+    },
+  };
+}
+
+async function downloadTest() {
+  const meter = makeMeter($("down"), DOWN_SECS, 0.15, 0.55);
+  const stopAt = performance.now() + DOWN_SECS * 1000;
+  const worker = async () => {
+    while (performance.now() < stopAt) {
+      const resp = await fetch("/download?bytes=" + DOWN_BYTES, { cache: "no-store" });
+      const reader = resp.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        meter.add(value.length);
+        if (performance.now() > stopAt) { await reader.cancel(); break; }
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: STREAMS }, worker));
+  return meter.stop();
+}
+
+// XHR gives reliable cross-browser upload progress (fetch upload streaming doesn't).
+function uploadOnce(blob, onProgress, signal) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let last = 0;
+    xhr.open("POST", "/upload");
+    xhr.upload.onprogress = e => { onProgress(e.loaded - last); last = e.loaded; };
+    xhr.onload = () => resolve();
+    xhr.onerror = () => reject(new Error("upload failed"));
+    signal.addEventListener("abort", () => { try { xhr.abort(); } catch {} resolve(); });
+    xhr.send(blob);
+  });
+}
+
+async function uploadTest() {
+  // crypto.getRandomValues caps at 64KB per call; repeat one random chunk.
+  const chunk = crypto.getRandomValues(new Uint8Array(65536));
+  const parts = [];
+  for (let i = 0; i < UP_BYTES / 65536; i++) parts.push(chunk);
+  const body = new Blob(parts);
+
+  const meter = makeMeter($("up"), UP_SECS, 0.55, 1.0);
+  const ctl = new AbortController();
+  const stopAt = performance.now() + UP_SECS * 1000;
+  const worker = async () => {
+    while (performance.now() < stopAt && !ctl.signal.aborted) {
+      await uploadOnce(body, n => meter.add(n), ctl.signal);
+    }
+  };
+  const timer = setTimeout(() => ctl.abort(), UP_SECS * 1000 + 100);
+  await Promise.all(Array.from({ length: 2 }, worker));
+  clearTimeout(timer);
+  return meter.stop();
+}
+
+$("go").addEventListener("click", async () => {
+  const btn = $("go");
+  btn.disabled = true;
+  $("down").innerHTML = "&ndash;"; $("up").innerHTML = "&ndash;"; $("ping").innerHTML = "&ndash;";
+  try {
+    setStatus("measuring ping…");
+    const p = await pingTest();
+    $("ping").textContent = p.median.toFixed(1) + " / " + p.jitter.toFixed(1);
+    setStatus("testing download…");
+    await downloadTest();
+    setStatus("testing upload…");
+    await uploadTest();
+    setStatus("done");
+    setBar(1);
+  } catch (e) {
+    setStatus("test failed: " + e.message, true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
