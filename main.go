@@ -2,8 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
+	"os/signal"
+	"strconv"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/alecthomas/kingpin/v2"
@@ -17,11 +22,24 @@ import (
 
 const (
 	namespace = "mailgun"
+
+	// shutdownGrace bounds how long the HTTP server waits for active scrapes
+	// to finish after the upstream context has been canceled.
+	shutdownGrace = 5 * time.Second
 )
 
-// Exporter collects metrics from Mailgun's via their API.
+// Exporter collects metrics from Mailgun via their API.
+//
+// Collection is orchestrated by scrape.go: concurrent per-domain fetches,
+// per-target failure isolation and exponential backoff, and a single-flight
+// gate so overlapping /metrics requests share one upstream round.
 type Exporter struct {
-	mg              MailgunClient
+	mg MailgunClient
+
+	// Prometheus descriptors. The set and order are stable: existing tests
+	// assert exactly 11 descriptors and existing dashboards rely on the
+	// metric names/labels. The three-valued health state is carried by the
+	// unlabeled mailgun_up gauge (1 / 0.5 / 0).
 	up              *prometheus.Desc
 	accepted        *prometheus.Desc
 	clicked         *prometheus.Desc
@@ -33,6 +51,26 @@ type Exporter struct {
 	stored          *prometheus.Desc
 	unsubscribed    *prometheus.Desc
 	state           *prometheus.Desc
+
+	// Collection tuning.
+	concurrency  int
+	callTimeout  time.Duration
+	scrapeBudget time.Duration
+	backoffs     *backoffTracker
+
+	// Lifecycle: rootCtx is canceled by Close (and at process shutdown) to
+	// abort in-flight upstream calls; wg tracks leader scrape goroutines.
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
+	wg         sync.WaitGroup
+	closeOnce  sync.Once
+	closed     chan struct{}
+
+	// Single-flight gate. flight is non-nil while a scrape is running;
+	// concurrent Collect calls attach to it and reuse its result.
+	flightMu     sync.Mutex
+	flight       *scrapeFlight
+	closedFlight *scrapeFlight
 }
 
 func prometheusDomainStatsDesc(metric string, help string) *prometheus.Desc {
@@ -61,7 +99,9 @@ func prometheusDomainStatsTypeDesc(metric string, help string) *prometheus.Desc 
 	)
 }
 
-// NewExporter returns an initialized exporter.
+// NewExporter returns an initialized exporter configured from the process
+// environment. MG_API_KEY is required; API_BASE overrides the upstream base
+// URL (used by tests and EU deployments).
 func NewExporter() *Exporter {
 	apiKey := os.Getenv("MG_API_KEY")
 	if apiKey == "" {
@@ -75,21 +115,77 @@ func NewExporter() *Exporter {
 		}
 	}
 
-	return NewExporterWithClient(NewMailgunClientWrapper(mg))
+	return NewExporterWithClient(NewMailgunClientWrapper(mg), optionsFromEnv()...)
+}
+
+// optionsFromEnv reads optional tuning overrides. Invalid values are ignored
+// with a warning so a misconfigured deployment never prevents startup.
+func optionsFromEnv() []ExporterOption {
+	var opts []ExporterOption
+
+	if v := os.Getenv("MG_SCRAPE_CONCURRENCY"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			opts = append(opts, WithConcurrency(n))
+		} else {
+			log.Warn().Str("MG_SCRAPE_CONCURRENCY", v).Msg("Ignoring invalid concurrency override")
+		}
+	}
+	if v := os.Getenv("MG_UPSTREAM_TIMEOUT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			opts = append(opts, WithCallTimeout(d))
+		} else {
+			log.Warn().Str("MG_UPSTREAM_TIMEOUT", v).Msg("Ignoring invalid timeout override")
+		}
+	}
+	if v := os.Getenv("MG_SCRAPE_BUDGET"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			opts = append(opts, WithScrapeBudget(d))
+		} else {
+			log.Warn().Str("MG_SCRAPE_BUDGET", v).Msg("Ignoring invalid scrape budget override")
+		}
+	}
+	if base := os.Getenv("MG_BACKOFF_BASE"); base != "" {
+		max := os.Getenv("MG_BACKOFF_MAX")
+		baseD, err1 := time.ParseDuration(base)
+		maxD, err2 := time.ParseDuration(max)
+		if err1 == nil && baseD > 0 && err2 == nil && maxD >= baseD {
+			opts = append(opts, WithBackoff(baseD, maxD))
+		} else {
+			log.Warn().Str("MG_BACKOFF_BASE", base).Str("MG_BACKOFF_MAX", max).
+				Msg("Ignoring invalid backoff override (set both to positive durations, max >= base)")
+		}
+	}
+
+	return opts
 }
 
 // NewExporterWithClient returns an initialized exporter with a custom client.
-// This is primarily used for testing with mock clients.
-func NewExporterWithClient(mg MailgunClient) *Exporter {
-	return &Exporter{
-		mg: mg,
+// This is primarily used for testing with mock/fake clients; optional options
+// tune concurrency, timeouts and backoff.
+func NewExporterWithClient(mg MailgunClient, opts ...ExporterOption) *Exporter {
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+
+	closed := make(chan struct{})
+	closedDone := make(chan struct{})
+	close(closedDone)
+
+	e := &Exporter{
+		mg:           mg,
+		concurrency:  defaultConcurrency,
+		callTimeout:  defaultCallTimeout,
+		scrapeBudget: defaultScrapeBudget,
+		backoffs:     newBackoffTracker(defaultBackoffBase, defaultBackoffMax, systemClock{}),
+		rootCtx:      rootCtx,
+		rootCancel:   rootCancel,
+		closed:       closed,
+		closedFlight: &scrapeFlight{done: closedDone},
 		up: prometheus.NewDesc(
 			prometheus.BuildFQName(
 				"mailgun",
 				"",
 				"up",
 			),
-			"'1' if the last scrape of Mailgun's API was successful, '0' otherwise.",
+			"'1' if the last scrape collected every domain, '0.5' if some domains failed, '0' if all failed or the domain list could not be fetched.",
 			nil,
 			nil,
 		),
@@ -140,6 +236,12 @@ func NewExporterWithClient(mg MailgunClient) *Exporter {
 			nil,
 		),
 	}
+
+	for _, opt := range opts {
+		opt(e)
+	}
+
+	return e
 }
 
 // Describe implements prometheus.Collector.
@@ -157,77 +259,6 @@ func (e *Exporter) Describe(ch chan<- *prometheus.Desc) {
 	ch <- e.state
 }
 
-// Collect implements prometheus.Collector. It only initiates a scrape of
-// Collins if no scrape is currently ongoing. If a scrape of Collins is
-// currently ongoing, Collect waits for it to end and then uses its result to
-// collect the metrics.
-func (e *Exporter) Collect(ch chan<- prometheus.Metric) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
-	defer cancel()
-
-	domains, err := e.mg.GetDomains(ctx)
-	if err != nil {
-		ch <- prometheus.MustNewConstMetric(e.up, prometheus.GaugeValue, 0)
-		log.Error().Err(err).Msgf("Scrape of Mailgun's API failed: %s", err)
-		return
-	}
-
-	log.Debug().Int("count", len(domains)).Msg("Fetched domains")
-
-	for _, info := range domains {
-		domain := info.Name
-
-		state := 1
-		if info.State != "active" {
-			state = 0
-		}
-		ch <- prometheus.MustNewConstMetric(e.state, prometheus.GaugeValue, float64(state), domain)
-
-		metrics, err := e.mg.GetMetrics(ctx, domain)
-		if err != nil {
-			log.Error().Err(err).Msgf("Failed to get metrics for domain %s", domain)
-			continue
-		}
-
-		// Helper function to safely get uint64 pointer value
-		getVal := func(p *uint64) float64 {
-			if p == nil {
-				return 0
-			}
-			return float64(*p)
-		}
-
-		if metrics.AcceptedIncomingCount == nil && metrics.AcceptedOutgoingCount == nil {
-			log.Warn().Str("domain", domain).
-				Msg("Metrics API returned no data; check that your Mailgun plan includes the analytics API, or verify that there was mail activity in the last 4h.")
-		}
-
-		ch <- prometheus.MustNewConstMetric(e.accepted, prometheus.GaugeValue, getVal(metrics.AcceptedIncomingCount), domain, "incoming")
-		ch <- prometheus.MustNewConstMetric(e.accepted, prometheus.GaugeValue, getVal(metrics.AcceptedOutgoingCount), domain, "outgoing")
-
-		ch <- prometheus.MustNewConstMetric(e.clicked, prometheus.GaugeValue, getVal(metrics.ClickedCount), domain)
-		ch <- prometheus.MustNewConstMetric(e.complained, prometheus.GaugeValue, getVal(metrics.ComplainedCount), domain)
-
-		ch <- prometheus.MustNewConstMetric(e.delivered, prometheus.GaugeValue, getVal(metrics.DeliveredHTTPCount), domain, "http")
-		ch <- prometheus.MustNewConstMetric(e.delivered, prometheus.GaugeValue, getVal(metrics.DeliveredSMTPCount), domain, "smtp")
-
-		ch <- prometheus.MustNewConstMetric(e.failedPermanent, prometheus.GaugeValue, getVal(metrics.HardBouncesCount), domain, "bounce")
-		ch <- prometheus.MustNewConstMetric(e.failedPermanent, prometheus.GaugeValue, getVal(metrics.DelayedBounceCount), domain, "delayed_bounce")
-		ch <- prometheus.MustNewConstMetric(e.failedPermanent, prometheus.GaugeValue, getVal(metrics.SuppressedBouncesCount), domain, "suppress_bounce")
-		ch <- prometheus.MustNewConstMetric(e.failedPermanent, prometheus.GaugeValue, getVal(metrics.SuppressedComplaintsCount), domain, "suppress_complaint")
-		ch <- prometheus.MustNewConstMetric(e.failedPermanent, prometheus.GaugeValue, getVal(metrics.SuppressedUnsubscribedCount), domain, "suppress_unsubscribe")
-		ch <- prometheus.MustNewConstMetric(e.failedPermanent, prometheus.GaugeValue, getVal(metrics.SoftBouncesCount), domain, "soft_bounce")
-
-		ch <- prometheus.MustNewConstMetric(e.failedTemporary, prometheus.GaugeValue, getVal(metrics.TemporaryFailedESPBlockCount), domain, "esp_block")
-
-		ch <- prometheus.MustNewConstMetric(e.opened, prometheus.GaugeValue, getVal(metrics.OpenedCount), domain)
-		ch <- prometheus.MustNewConstMetric(e.stored, prometheus.GaugeValue, getVal(metrics.StoredCount), domain)
-		ch <- prometheus.MustNewConstMetric(e.unsubscribed, prometheus.GaugeValue, getVal(metrics.UnsubscribedCount), domain)
-	}
-
-	ch <- prometheus.MustNewConstMetric(e.up, prometheus.GaugeValue, 1)
-}
-
 func main() {
 	var (
 		listenAddress = kingpin.Flag("web.listen-address", "Address to listen on for web interface and telemetry.").Default(":9616").String()
@@ -236,7 +267,6 @@ func main() {
 
 	if fileInfo, _ := os.Stdout.Stat(); (fileInfo.Mode() & os.ModeCharDevice) != 0 {
 		log.Logger = log.Output(zerolog.ConsoleWriter{Out: os.Stderr})
-
 	}
 
 	kingpin.Version(version.Print("prometheus-mailgun-exporter"))
@@ -245,24 +275,62 @@ func main() {
 	log.Info().Msgf("Starting Mailgun exporter %v", version.Info())
 	log.Info().Msgf("Build context %v", version.BuildContext())
 
-	prometheus.MustRegister(NewExporter())
-	http.Handle(*metricsPath, promhttp.Handler())
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	exporter := NewExporter()
+	prometheus.MustRegister(exporter)
+
+	mux := http.NewServeMux()
+	mux.Handle(*metricsPath, promhttp.Handler())
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`<html>
 			<head><title>Mailgun Exporter</title></head>
             <body>
             <h1>Mailgun Exporter</h1>
             <p><a href='` + *metricsPath + `'>Metrics</a></p>
-			<p><a href='/healthz'>Health</a></p>
+				<p><a href='/healthz'>Health</a></p>
             </body>
             </html>`))
 	})
-	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
-	log.Info().Msgf("Starting HTTP server on listen address %s and metric path %s", *listenAddress, *metricsPath)
 
-	if err := http.ListenAndServe(*listenAddress, nil); err != nil {
-		log.Fatal().Err(err).Msgf("%v", err)
+	server := &http.Server{
+		Addr:              *listenAddress,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		log.Info().Msgf("Starting HTTP server on listen address %s and metric path %s", *listenAddress, *metricsPath)
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+		close(serverErr)
+	}()
+
+	// Shut down on SIGINT/SIGTERM. On signal we first cancel the exporter's
+	// root context so in-flight upstream scrapes abort within their call
+	// deadlines, then drain the HTTP server with a bounded grace period.
+	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	select {
+	case err, ok := <-serverErr:
+		if ok && err != nil {
+			log.Fatal().Err(err).Msgf("%v", err)
+		}
+		return
+	case <-signalCtx.Done():
+		log.Info().Msg("Shutdown signal received; stopping in-flight scrapes")
+
+		exporter.Close()
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownGrace)
+		defer cancel()
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			log.Error().Err(err).Msg("HTTP server shutdown did not complete within the grace period")
+		}
+		log.Info().Msg("Mailgun exporter stopped")
 	}
 }
