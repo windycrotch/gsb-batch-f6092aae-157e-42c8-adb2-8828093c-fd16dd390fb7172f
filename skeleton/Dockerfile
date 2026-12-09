@@ -28,8 +28,7 @@ RUN pip3 install --upgrade pip
 RUN pip3 install --trusted-host pypi.python.org -r requirements.txt
 
 # TCP port exposed by the container (NAT)
-EXPOSE 5999   
-# (change this)
+EXPOSE 5016
 
 # Run app.py when the container launches
-CMD ["gunicorn", "engine-skeleton:app", "-b", "0.0.0.0:5999", "--access-logfile", "-", "--threads", "10"]
+CMD ["gunicorn", "engine-skeleton:app", "-b", "0.0.0.0:5016", "--access-logfile", "-", "--threads", "10"]

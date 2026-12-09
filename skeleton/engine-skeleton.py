@@ -1,26 +1,42 @@
 # -*- coding: utf-8 -*-
-"""Skeleton PatrOwl engine application."""
+"""Skeleton PatrOwl engine application.
 
+The scan lifecycle (admission, status, stop, clean, result collection) is
+delegated to the shared :class:`PatrowlEngine` implementation so that the
+concurrency, quota and terminal-state guarantees are enforced in one place.
+"""
+
+import json
 import os
 import sys
-import json
 import time
-import threading
-from urllib.parse import urlparse
-from flask import Flask, request, jsonify
-from PatrowlEnginesUtils.PatrowlEngine import _json_serial
-from PatrowlEnginesUtils.PatrowlEngine import PatrowlEngine
 
-# from PatrowlEnginesUtils.PatrowlEngine import PatrowlEngineFinding
-from PatrowlEnginesUtils.PatrowlEngineExceptions import PatrowlEngineExceptions
+from flask import Flask, jsonify, request
+
+APP_BASE_DIR = os.path.dirname(os.path.realpath(__file__))
+
+# The shared framework lives in ``engines/utils`` inside this repository and is
+# also published as ``PatrowlEnginesUtils``.  Prefer the vendored copy so the
+# engine always runs the implementation that ships with this checkout; fall
+# back to the installed package for the standalone (Docker) layout.
+_UTILS_DIR = os.path.join(APP_BASE_DIR, "..", "engines", "utils")
+if os.path.isdir(_UTILS_DIR):
+    if _UTILS_DIR not in sys.path:
+        sys.path.insert(0, _UTILS_DIR)
+    from PatrowlEngine import _json_serial  # noqa: F401
+    from PatrowlEngine import PatrowlEngine
+    from PatrowlEngineExceptions import PatrowlEngineExceptions
+else:  # pragma: no cover - standalone package deployment
+    from PatrowlEnginesUtils.PatrowlEngine import _json_serial  # noqa: F401
+    from PatrowlEnginesUtils.PatrowlEngine import PatrowlEngine
+    from PatrowlEnginesUtils.PatrowlEngineExceptions import PatrowlEngineExceptions
 
 app = Flask(__name__)
 APP_DEBUG = False
 APP_HOST = "0.0.0.0"
 APP_PORT = 5016
-APP_MAXSCANS = 5
+APP_MAXSCANS = int(os.environ.get("APP_MAXSCANS", 5))
 APP_ENGINE_NAME = "skeleton"
-APP_BASE_DIR = os.path.dirname(os.path.realpath(__file__))
 
 engine = PatrowlEngine(
     app=app, base_dir=APP_BASE_DIR, name=APP_ENGINE_NAME, max_scans=APP_MAXSCANS
@@ -125,19 +141,27 @@ def getreport(scan_id):
 def _loadconfig():
     conf_file = APP_BASE_DIR + "/skeleton.json"
     if os.path.exists(conf_file):
-        json_data = open(conf_file)
-        engine.scanner = json.load(json_data)
+        with open(conf_file) as json_data:
+            engine.scanner = json.load(json_data)
         engine.scanner["status"] = "READY"
+
+        engine.version = engine.scanner.get("version", engine.version)
+        engine.description = engine.scanner.get("description", "")
+        engine.options = engine.scanner.get("options", {})
+        engine.allowed_asset_types = engine.scanner.get("allowed_asset_types", [])
 
         version_filename = APP_BASE_DIR + "/VERSION"
         if os.path.exists(version_filename):
-            version_file = open(version_filename, "r")
-            engine.version = version_file.read().rstrip("\n")
-            version_file.close()
+            with open(version_filename, "r") as version_file:
+                engine.version = version_file.read().rstrip("\n")
 
-    else:
-        print("Error: config file '{}' not found".format(conf_file))
-        return {"status": "error", "reason": "config file not found"}
+        engine.status = "READY"
+        return {"status": "READY"}
+
+    print("Error: config file '{}' not found".format(conf_file))
+    engine.scanner = {"status": "ERROR"}
+    engine.status = "ERROR"
+    return {"status": "ERROR", "reason": "config file not found"}
 
 
 @app.route("/engines/skeleton/reloadconfig", methods=["GET"])
@@ -152,32 +176,26 @@ def reloadconfig():
 def start_scan():
     res = {"page": "startscan"}
 
-    # Check the scanner is ready to start a new scan
-    if len(engine.scans) == APP_MAXSCANS:
-        res.update(
-            {
-                "status": "error",
-                "reason": "Scan refused: max concurrent active scans reached ({})".format(
-                    APP_MAXSCANS
-                ),
-            }
-        )
-        return jsonify(res)
-
-    status()
-    if engine.scanner["status"] != "READY":
+    # Refuse early (and unambiguously) when the engine has no usable config,
+    # instead of failing later on asset validation or admitting a scan.
+    if not engine.scanner_ready():
         res.update(
             {
                 "status": "refused",
                 "details": {
                     "reason": "scanner not ready",
-                    "status": engine.scanner["status"],
+                    "status": engine.scanner.get("status", engine.status),
                 },
             }
         )
         return jsonify(res)
 
-    data = json.loads(request.data)
+    try:
+        data = json.loads(request.data)
+    except (TypeError, ValueError):
+        res.update({"status": "error", "reason": "arg error, invalid JSON payload"})
+        return jsonify(res)
+
     if "assets" not in data.keys() or "scan_id" not in data.keys():
         res.update(
             {
@@ -200,7 +218,7 @@ def start_scan():
             return jsonify(res)
 
         # Supported datatypes
-        if asset["datatype"] not in engine.scanner["allowed_asset_types"]:
+        if asset["datatype"] not in engine.scanner.get("allowed_asset_types", []):
             res.update(
                 {
                     "status": "error",
@@ -212,55 +230,45 @@ def start_scan():
             return jsonify(res)
 
         if asset["datatype"] == "url":
-            parsed_uri = urlparse.urlparse(asset["value"])
+            from urllib.parse import urlparse
+
+            parsed_uri = urlparse(asset["value"])
             asset["value"] = parsed_uri.netloc
 
         assets.append(asset["value"])
 
     scan_id = str(data["scan_id"])
+    options = data.get("options", {})
 
-    if data["scan_id"] in engine.scans.keys():
-        res.update(
-            {
-                "status": "refused",
-                "details": {
-                    "reason": "scan '{}' already launched".format(data["scan_id"]),
-                },
-            }
-        )
+    # Atomic admission: enforces the quota and leaves no placeholder behind
+    # when the request is refused.
+    accepted, payload = engine.admit_scan(scan_id, assets, options, findings={})
+    if not accepted:
+        res.update(payload)
+        res.setdefault("details", {"scan_id": scan_id})
         return jsonify(res)
 
-    scan = {
-        # 'assets':       data['assets'],
-        "assets": assets,
-        "threads": [],
-        "options": data["options"],
-        "scan_id": scan_id,
-        "status": "STARTED",
-        "started_at": int(time.time() * 1000),
-        "findings": {},
-    }
+    engine.spawn_scan_thread(scan_id, _scan_urls, args=(scan_id,))
 
-    engine.scans.update({scan_id: scan})
-    thread = threading.Thread(target=_scan_urls, args=(scan_id,))
-    thread.start()
-    engine.scans[scan_id]["threads"].append(thread)
-
-    res.update({"status": "accepted", "details": {"scan_id": scan["scan_id"]}})
-
+    res.update({"status": "accepted", "details": {"scan_id": scan_id}})
     return jsonify(res)
 
 
 def _scan_urls(scan_id):
-    assets = []
-    for asset in engine.scans[scan_id]["assets"]:
-        assets.append(asset)
+    scan = engine.scans.get(scan_id)
+    if scan is None or engine.is_scan_cancelled(scan_id):
+        return False
 
-    for asset in assets:
-        if asset not in engine.scans[scan_id]["findings"]:
-            engine.scans[scan_id]["findings"][asset] = {}
+    for asset in list(scan["assets"]):
+        # Stop/clean may remove the scan mid-flight; leave the results alone.
+        scan = engine.scans.get(scan_id)
+        if scan is None or engine.is_scan_cancelled(scan_id):
+            return False
+        findings = scan["findings"]
+        if asset not in findings:
+            findings[asset] = {}
         try:
-            engine.scans[scan_id]["findings"][asset]["issues"] = get_report(asset)
+            findings[asset]["issues"] = get_report(asset)
         except Exception as e:
             print("_scan_urls: API Connexion error (quota?)")
             print(e)
@@ -270,7 +278,7 @@ def _scan_urls(scan_id):
 
 
 def get_report(asset):
-    """Get Skeleton XML report."""
+    """Get Skeleton report."""
     result_code = os.system("host {} >/dev/null 2>&1".format(asset))
     issues = []
     if result_code != 0:
@@ -280,17 +288,20 @@ def get_report(asset):
 
 def _parse_results(scan_id):
     issues = []
-    summary = {}
-
     nb_vulns = {"info": 0, "low": 0, "medium": 0, "high": 0}
     timestamp = int(time.time() * 1000)
 
-    for asset in engine.scans[scan_id]["findings"]:
-        if engine.scans[scan_id]["findings"][asset]["issues"]:
+    scan = engine.scans.get(scan_id)
+    if scan is None:
+        return [], {}, "scan_id '{}' not found".format(scan_id)
+
+    for asset in scan["findings"]:
+        asset_findings = scan["findings"][asset]
+        if asset_findings.get("issues"):
             description = "On the host {} appear in {} identified in blacklist engines or online reputation tools :\n".format(
-                asset, len(engine.scans[scan_id]["findings"][asset]["issues"])
+                asset, len(asset_findings["issues"])
             )
-            for eng in engine.scans[scan_id]["findings"][asset]["issues"]:
+            for eng in asset_findings["issues"]:
                 description = description + eng + "\n"
             description = (
                 description
@@ -339,72 +350,41 @@ def _parse_results(scan_id):
         "nb_medium": nb_vulns["medium"],
         "nb_high": nb_vulns["high"],
         "engine_name": "skeleton",
-        "engine_version": engine.scanner["version"],
+        "engine_version": engine.version,
     }
 
-    return issues, summary
+    return issues, summary, None
 
 
 @app.route("/engines/skeleton/getfindings/<scan_id>", methods=["GET"])
 def getfindings(scan_id):
-    res = {"page": "getfindings", "scan_id": scan_id}
-
-    # check if the scan_id exists
-    if scan_id not in engine.scans.keys():
-        res.update(
-            {"status": "error", "reason": "scan_id '{}' not found".format(scan_id)}
-        )
-        return jsonify(res)
-
-    # check if the scan is finished
-    status()
-    if engine.scans[scan_id]["status"] != "FINISHED":
-        res.update(
-            {
-                "status": "error",
-                "reason": "scan_id '{}' not finished (status={})".format(
-                    scan_id, engine.scans[scan_id]["status"]
-                ),
-            }
-        )
-        return jsonify(res)
-
-    issues, summary = _parse_results(scan_id)
-
-    scan = {
-        "scan_id": scan_id,
-        "assets": engine.scans[scan_id]["assets"],
-        "options": engine.scans[scan_id]["options"],
-        "status": engine.scans[scan_id]["status"],
-        "started_at": engine.scans[scan_id]["started_at"],
-        "finished_at": engine.scans[scan_id]["finished_at"],
-    }
-
-    # Store the findings in a file
-    with open(
-        APP_BASE_DIR + "/results/skeleton_" + scan_id + ".json", "w"
-    ) as report_file:
-        json.dump(
-            {"scan": scan, "summary": summary, "issues": issues},
-            report_file,
-            default=_json_serial,
-        )
-
-    # remove the scan from the active scan list
-    clean_scan(scan_id)
-
-    res.update(
-        {"scan": scan, "summary": summary, "issues": issues, "status": "success"}
-    )
-    return jsonify(res)
+    """Collect results once, persist them and release the quota slot."""
+    ok, payload = engine.fetch_scan_results(scan_id, parser=_parse_results)
+    return jsonify(payload)
 
 
-@app.before_first_request
-def main():
-    """First function called."""
+def _initialize():
+    """Create the results directory and load configuration exactly once."""
     if not os.path.exists(APP_BASE_DIR + "/results"):
         os.makedirs(APP_BASE_DIR + "/results")
-    _loadconfig()
+    if engine.status in ("INIT", "ERROR"):
+        _loadconfig()
+
+
+_initialized = {"done": False}
+
+
+@app.before_request
+def _before_request_initialize():
+    if not _initialized["done"]:
+        _initialize()
+        _initialized["done"] = True
+
+
+# Initialise eagerly as well so that importing the module yields a ready
+# engine (also covers Flask versions without ``before_first_request``).
+_initialize()
+_initialized["done"] = True
 
 
 if __name__ == "__main__":
