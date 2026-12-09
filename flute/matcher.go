@@ -1,8 +1,6 @@
 package flute
 
 import (
-	"fmt"
-	"io"
 	"net/http"
 	"reflect"
 	"strings"
@@ -97,9 +95,9 @@ func matchBodyString(req *http.Request, matcher Matcher) (bool, error) {
 	if req.Body == nil {
 		return false, nil
 	}
-	b, err := io.ReadAll(req.Body)
+	b, err := readBody(req)
 	if err != nil {
-		return false, fmt.Errorf("failed to read the request body: %w", err)
+		return false, err
 	}
 	return matcher.BodyString == string(b), nil
 }
@@ -111,9 +109,9 @@ func matchBodyJSONString(req *http.Request, matcher Matcher) (bool, error) {
 	if req.Body == nil {
 		return false, nil
 	}
-	b, err := io.ReadAll(req.Body)
+	b, err := readBody(req)
 	if err != nil {
-		return false, fmt.Errorf("failed to read the request body: %w", err)
+		return false, err
 	}
 	return dataeq.JSON.Equal(b, []byte(matcher.BodyJSONString))
 }
@@ -125,9 +123,9 @@ func matchBodyJSON(req *http.Request, matcher Matcher) (bool, error) {
 	if req.Body == nil {
 		return false, nil
 	}
-	b, err := io.ReadAll(req.Body)
+	b, err := readBody(req)
 	if err != nil {
-		return false, fmt.Errorf("failed to read the request body: %w", err)
+		return false, err
 	}
 	return dataeq.JSON.Equal(b, matcher.BodyJSON)
 }

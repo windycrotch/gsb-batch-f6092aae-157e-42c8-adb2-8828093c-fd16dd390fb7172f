@@ -3,7 +3,6 @@ package flute
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -64,7 +63,7 @@ func testBodyString(t *testing.T, req *http.Request, service Service, route Rout
 			makeMsg("request body should match", service.Endpoint, route.Name))
 		return
 	}
-	b, err := io.ReadAll(req.Body)
+	b, err := readBody(req)
 	if err != nil {
 		assert.Fail(
 			t, makeMsg(
@@ -107,7 +106,7 @@ func testBodyJSON(t *testing.T, req *http.Request, service Service, route Route)
 			makeMsg("request body should match", service.Endpoint, route.Name))
 		return
 	}
-	b, err := io.ReadAll(req.Body)
+	b, err := readBody(req)
 	if err != nil {
 		assert.Fail(
 			t, makeMsg(
@@ -138,7 +137,7 @@ func testBodyJSONString(t *testing.T, req *http.Request, service Service, route 
 			makeMsg("request body should match", service.Endpoint, route.Name))
 		return
 	}
-	b, err := io.ReadAll(req.Body)
+	b, err := readBody(req)
 	if err != nil {
 		assert.Fail(
 			t, makeMsg(

@@ -26,36 +26,54 @@ body:
 
 // RoundTrip implements http.RoundTripper.
 // RoundTrip traverses the matched route and run the test and returns response.
+//
+// RoundTrip reads the request body only once and closes the original body.
+// The matcher, tester, and response stages all see the same body content,
+// and the request is handled on a per-call copy so that concurrent
+// RoundTrips through the same Transport never interfere with each other.
 func (transport Transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	body, err := snapshotRequestBody(req)
+	if err != nil {
+		transport.logf("failed to read the request body: %v", err)
+	}
+	creq := cloneRequestWithBody(req, body)
 	for _, service := range transport.Services {
-		if !isMatchService(req, service) {
+		if !isMatchService(creq, service) {
 			continue
 		}
 		for _, route := range service.Routes {
-			b, err := isMatch(req, route.Matcher)
+			b, err := isMatch(creq, route.Matcher)
 			if err != nil {
-				if transport.T != nil {
-					transport.T.Logf("failed to check whether the route matches the request: %v", err)
-				} else {
-					fmt.Fprintf(os.Stderr, "failed to check whether the route matches the request: %v\n", err)
-				}
+				transport.logf("failed to check whether the route matches the request: %v", err)
 			}
 			if !b {
 				continue
 			}
 			// test
 			if transport.T != nil {
-				testRequest(transport.T, req, service, route)
+				rewindBody(creq)
+				testRequest(transport.T, creq, service, route)
 			}
 			// return response
-			return createHTTPResponse(req, route.Response)
+			rewindBody(creq)
+			return createHTTPResponse(creq, route.Response)
 		}
 	}
 	// no route matches the request
 	if transport.Transport != nil {
-		return transport.Transport.RoundTrip(req)
+		// hand the request over with the body intact
+		rewindBody(creq)
+		return transport.Transport.RoundTrip(creq)
 	}
-	return noMatchedRouteRoundTrip(transport.T, req)
+	return noMatchedRouteRoundTrip(transport.T, creq)
+}
+
+func (transport Transport) logf(format string, args ...any) {
+	if transport.T != nil {
+		transport.T.Logf(format, args...)
+	} else {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+	}
 }
 
 func makeNoMatchedRouteMsg(t *testing.T, req *http.Request) string {
@@ -76,7 +94,7 @@ func makeNoMatchedRouteMsg(t *testing.T, req *http.Request) string {
 
 	body := ""
 	if req.Body != nil {
-		b, err := io.ReadAll(req.Body)
+		b, err := readBody(req)
 		if err != nil {
 			assert.Nil(t, err, "failed to reqd the request body")
 		} else {
