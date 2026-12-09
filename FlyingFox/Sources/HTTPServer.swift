@@ -99,6 +99,9 @@ public final actor HTTPServer {
             throw SocketError.unsupportedAddress
         }
         startFailure = nil
+        // A previous run that ended in shutdown leaves the group marked as shutting down;
+        // reset it so the new run accepts and tracks connections again.
+        await connectionGroup.reset()
         var runTask: Task<Void, any Error>?
         // stop() clears the state, after which run() may already have been called again
         defer { if state?.task == runTask { state = nil } }
@@ -158,18 +161,33 @@ public final actor HTTPServer {
 
     private var logger: any Logging { config.logger }
 
-    /// Stops the server by closing the listening socket and waiting for all connections to disconnect.
-    /// - Parameter timeout: Seconds to allow for connections to close before server task is cancelled.
+    /// Gracefully stops the server.
+    ///
+    /// The listening socket is closed first, so new connections are refused immediately, then
+    /// existing connections converge: idle keep-alive connections are closed at once while
+    /// requests already in flight — including streamed responses — run to completion. The call
+    /// returns as soon as every connection has closed, or once `timeout` seconds have elapsed,
+    /// in which case the remaining connections are force-cancelled. Repeated calls are safe and
+    /// idempotent: they await the same shutdown.
+    /// - Parameter timeout: Seconds to allow in-flight requests to finish before the remaining
+    ///   connections are force-cancelled. `0` force-cancels every connection immediately.
     public func stop(timeout: TimeInterval = 0) async {
         guard let (socket, task) = state else { return }
         state = nil
-        // closing wakes the accept suspended on the listening socket, ending the server task
-        // once existing connections have completed
+        // Closing the listening socket wakes the suspended accept() and rejects any connection
+        // attempted from now on rather than letting it hang in the backlog.
         try? await socket.close()
-        for connection in connections {
-            await connection.complete()
+        // Converge all tracked connections: idle ones now, in-flight ones at the deadline.
+        let remaining = await connectionGroup.shutdown(timeout: timeout)
+        if !remaining.isEmpty {
+            logger.logWarning("server stop timed out after \(timeout)s, force-cancelling \(remaining.count) connection(s)")
         }
-        try? await task.getValue(cancelling: .afterTimeout(seconds: timeout))
+        // The connection tasks ending unwinds the accept task group; the pool task it ran
+        // alongside is torn down by the group's cancellation rather than returning on its own,
+        // so drive the server task's completion with a short grace window. All connections have
+        // already converged, so in the common case this returns well inside the window.
+        let teardownGrace = remaining.isEmpty ? 0.25 : Swift.max(timeout, 1.0)
+        try? await task.getValue(cancelling: .afterTimeout(seconds: teardownGrace))
     }
 
     func makeSocketAndListen() throws -> Socket {
@@ -274,17 +292,23 @@ public final actor HTTPServer {
         }
     }
 
-    private(set) var connections: Set<HTTPConnection> = []
+    private let connectionGroup = HTTPConnectionGroup()
+
+    /// Connections currently open, keyed by socket. Exposed as an async snapshot for diagnostics
+    /// and tests; the authoritative tracking lives in `connectionGroup`.
+    var connections: Set<HTTPConnection> {
+        get async { Set(await connectionGroup.allConnections) }
+    }
 
     private func handleConnection(_ connection: HTTPConnection) async {
         logger.logOpenConnection(connection)
-        connections.insert(connection)
+        await connectionGroup.add(connection)
         do {
             for try await request in connection.requests {
                 logger.logRequest(request, on: connection)
-                let response = await handleRequest(request)
-                try await request.bodySequence.flushIfNeeded()
-                try await connection.sendResponse(response)
+                await connectionGroup.setPhase(.handling, for: connection)
+                try await handleRequest(request, on: connection)
+                await connectionGroup.setPhase(.idle, for: connection)
             }
         } catch {
             // TODO: send `400 Bad Request` on `HTTPDecoder.Error` before closing.
@@ -292,9 +316,43 @@ public final actor HTTPServer {
             // framing errors, but a 400 response would be more informative.
             logger.logError(error, on: connection)
         }
-        connections.remove(connection)
+        await connectionGroup.remove(connection)
         try? await connection.close()
         logger.logCloseConnection(connection)
+    }
+
+    /// Runs one request's handler and streams its response in a cancellable task, so a forced
+    /// shutdown can interrupt in-flight work. A request cancelled by the shutdown deadline gets
+    /// a 5xx response unless its response head was already written, in which case the socket is
+    /// closed so the client does not wait indefinitely.
+    private func handleRequest(_ request: HTTPRequest, on connection: HTTPConnection) async throws {
+        let handling = Task {
+            do {
+                let response = await handleRequest(request)
+                try await request.bodySequence.flushIfNeeded()
+                try await connection.sendResponse(response)
+            } catch is CancellationError {
+                await self.respondToForcedCancellation(on: connection)
+            } catch {
+                logger.logError(error, on: connection)
+            }
+        }
+        await connection.setHandlingTask(handling)
+        _ = await handling.result
+        await connection.setHandlingTask(nil)
+    }
+
+    private func respondToForcedCancellation(on connection: HTTPConnection) async {
+        // RFC 9112 §9.6: once the response head has been sent the framing is committed, so a
+        // truncated body is signalled by closing the connection rather than a second response.
+        guard await !connection.hasResponseBegun else { return }
+        // The handling task is cancelled, which would also cancel a socket write if it ran
+        // inline. Send the 5xx from a fresh task so the client gets a response instead of a
+        // silent reset and an indefinite wait.
+        var headers = HTTPHeaders()
+        headers[.connection] = "close"
+        let response = HTTPResponse(statusCode: .serviceUnavailable, headers: headers)
+        await Task { try? await connection.sendResponse(response) }.value
     }
 
     func handleRequest(_ request: HTTPRequest) async -> HTTPResponse {

@@ -53,7 +53,12 @@ let task = Task { try await server.run() }
 task.cancel()
 ```
 
-Gracefully shutdown the server after all existing requests complete, otherwise forcefully closing after a timeout:
+Gracefully shut the server down. The listening socket closes immediately so new connections
+are refused, idle keep-alive connections are released at once, and requests already in flight
+— including streamed responses — run to completion. The call returns as soon as every
+connection has closed, or once the timeout elapses, after which any remaining connections are
+force-cancelled and their requests answered with a 5xx where a response has not yet been sent.
+Repeated calls are safe and idempotent, and the server can be started again on the same port:
 
 ```swift
 await server.stop(timeout: 3)
