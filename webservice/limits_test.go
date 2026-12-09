@@ -104,21 +104,60 @@ func TestSpeedSessionBounds(t *testing.T) {
 		t.Fatal("stream limit bypass")
 	}
 	l.release(first, "ip1", "a")
-	if _, ok := l.start("ip1", "a", now); ok {
-		t.Fatal("released active transfers bypassed limit")
+	// A stopped session returns its global slot immediately even while its
+	// in-flight transfers drain, so a new visitor is admitted right away.
+	third, ok := l.start("ip3", "c", now)
+	if !ok {
+		t.Fatal("released session did not return its slot")
+	}
+	if _, code := l.enter(first, "ip1", "a", now); code != 403 {
+		t.Fatal("released session still admitted transfers")
 	}
 	for _, leave := range releases {
 		leave()
 		leave()
 	}
-	if _, ok := l.start("ip1", "a", now); !ok {
+	if n := len(l.sessions); n != 2 {
+		t.Fatalf("drained released session not reclaimed: %d", n)
+	}
+	if _, ok := l.start("ip4", "d", now); ok {
+		t.Fatal("global limit exceeded after drain")
+	}
+	l.release(second, "ip2", "b")
+	l.release(third, "ip3", "c")
+	if _, ok := l.start("ip4", "d", now); !ok {
 		t.Fatal("slot not released")
 	}
 	if _, code := l.enter(second, "ip2", "b", now.Add(speedSessionTTL)); code != 403 {
 		t.Fatal("expired token accepted")
 	}
-	if _, ok := l.start("ip3", "c", now.Add(speedSessionTTL)); !ok {
+	if _, ok := l.start("ip5", "e", now.Add(speedSessionTTL)); !ok {
 		t.Fatal("abandoned slots not reclaimed")
+	}
+}
+func TestSpeedSessionIdleReclaim(t *testing.T) {
+	l := &speedAdmission{sessions: map[string]*speedSession{}}
+	now := time.Now()
+	if _, ok := l.start("ip1", "a", now); !ok {
+		t.Fatal("first session")
+	}
+	second, _ := l.start("ip2", "b", now)
+	leave, code := l.enter(second, "ip2", "b", now)
+	if code != 0 {
+		t.Fatal(code)
+	}
+	// The visitor disappeared without calling stop: its idle grace must free
+	// the global slot within five seconds.
+	if _, ok := l.start("ip3", "c", now.Add(3*time.Second)); ok {
+		t.Fatal("idle session reclaimed too early")
+	}
+	if _, ok := l.start("ip3", "c", now.Add(6*time.Second)); !ok {
+		t.Fatal("idle session not reclaimed")
+	}
+	// The abandoned session's in-flight transfer is left to finish untouched.
+	leave()
+	if _, code := l.enter(second, "ip2", "b", now.Add(7*time.Second)); code != 403 {
+		t.Fatal("reclaimed idle session still admitted transfers")
 	}
 }
 func TestSpeedAdmissionHTTP(t *testing.T) {
@@ -162,7 +201,7 @@ func TestCredentialUpdateInvalidatesCache(t *testing.T) {
 		req := authRequest(password)
 		req.Host = rule.Domain
 		w := httptest.NewRecorder()
-		m.groups[rule.groupKey()].ServeHTTP(w, req)
+		m.route(rule.groupKey(), rule.Domain).handler.ServeHTTP(w, req)
 		return w.Code
 	}
 	if call("secret") != 302 {

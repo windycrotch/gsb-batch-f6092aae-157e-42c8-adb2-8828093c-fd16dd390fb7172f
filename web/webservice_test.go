@@ -5,8 +5,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/cxbdasheng/dnet/config"
 	"github.com/cxbdasheng/dnet/webservice"
@@ -87,5 +90,44 @@ func TestWebServiceAPISaveFailure(t *testing.T) {
 	s.WebServiceAPI(w, r)
 	if decodeResult(t, w).Status || !repo.conf.WebServiceEnabled {
 		t.Fatal("failed save changed config")
+	}
+}
+
+func TestWebServiceStatusQueryLatency(t *testing.T) {
+	repo := &stubRepository{}
+	repo.conf.WebServiceEnabled = true
+	m := webservice.NewManager()
+	defer m.Close()
+	s := NewServer(repo, nil)
+	s.WebServices = m
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var samples []time.Duration
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var local []time.Duration
+			for j := 0; j < 20; j++ {
+				start := time.Now()
+				r := httptest.NewRequest("GET", "/api/webservice", nil)
+				w := httptest.NewRecorder()
+				s.WebServiceAPI(w, r)
+				if w.Code != http.StatusOK {
+					t.Errorf("status query failed: %d %s", w.Code, w.Body.String())
+				}
+				local = append(local, time.Since(start))
+			}
+			mu.Lock()
+			samples = append(samples, local...)
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
+	p95 := samples[(len(samples)*95+99)/100-1]
+	t.Logf("50-concurrent status API: p95=%v max=%v", p95, samples[len(samples)-1])
+	if p95 > 100*time.Millisecond {
+		t.Fatalf("status query P95 %v exceeds 100ms", p95)
 	}
 }

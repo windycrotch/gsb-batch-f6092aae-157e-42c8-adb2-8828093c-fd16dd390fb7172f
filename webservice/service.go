@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cxbdasheng/dnet/certificates"
@@ -260,6 +261,13 @@ func newSite(r Rule, rules []Rule) *site {
 	s := &site{rule: r, transport: transport}
 	auth := newAccessAuth()
 	s.handler = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		// A running speed test is authorized by its session token alone. This
+		// keeps an established transfer alive across a credential change and
+		// guarantees it never reads the new credentials or target.
+		if r.serviceType() == "speedtest" && speedTestTransferRequest(req) {
+			speedTestManaged(w, req)
+			return
+		}
 		if r.AuthEnabled {
 			if code := auth.check(req, r, time.Now()); code != 0 {
 				if code == http.StatusTooManyRequests {
@@ -294,17 +302,33 @@ func newSite(r Rule, rules []Rule) *site {
 	return s
 }
 
+// snapshot is the immutable, committed view of all routes and certificates.
+// A single atomic pointer swap publishes every domain change at once, so a
+// request can never observe a half-applied multi-port submission.
+type snapshot struct {
+	routes map[string]map[string]*site
+	groups map[string]*group
+}
+
+func emptySnapshot() *snapshot {
+	return &snapshot{routes: map[string]map[string]*site{}, groups: map[string]*group{}}
+}
+
 type group struct {
 	mu          sync.RWMutex
+	manager     *Manager
+	key         string
 	rule        Rule
-	sites       map[string]*site
-	tlsConfig   *tls.Config
+	cert        atomic.Pointer[tls.Config]
 	listener    net.Listener
 	server      *http.Server
 	connections map[net.Conn]bool
 	closing     bool
-	listening   bool
+	serving     atomic.Bool
+	done        sync.WaitGroup
 }
+
+func (g *group) setServing(v bool) { g.serving.Store(v) }
 
 // Track sockets below TLS so shutdown also closes hijacked WebSocket streams.
 type trackedListener struct {
@@ -343,9 +367,7 @@ func (g *group) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	g.mu.RLock()
-	s := g.sites[domain(host)]
-	g.mu.RUnlock()
+	s := g.manager.route(g.key, domain(host))
 	if s == nil {
 		http.NotFound(w, r)
 		return
@@ -374,20 +396,19 @@ func (g *group) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (g *group) close() {
 	g.mu.Lock()
 	g.closing = true
-	g.listening = false
+	g.serving.Store(false)
 	connections := make([]net.Conn, 0, len(g.connections))
 	for c := range g.connections {
 		connections = append(connections, c)
 	}
-	sites := g.sites
 	g.mu.Unlock()
 	g.server.Close()
 	g.listener.Close()
+	// Wait for Accept/Serve to release the socket before returning: callers
+	// (including a rollback) may immediately rebind the same address.
+	g.done.Wait()
 	for _, c := range connections {
 		c.Close()
-	}
-	for _, s := range sites {
-		s.transport.CloseIdleConnections()
 	}
 }
 
@@ -396,29 +417,55 @@ type Status struct {
 	Listening bool   `json:"listening"`
 }
 type Manager struct {
-	mu     sync.Mutex
-	groups map[string]*group
-	closed bool
+	mu      sync.Mutex
+	groups  map[string]*group
+	current atomic.Pointer[snapshot]
+	closed  bool
 }
 
-func NewManager() *Manager { return &Manager{groups: map[string]*group{}} }
+func NewManager() *Manager {
+	m := &Manager{groups: map[string]*group{}}
+	m.current.Store(emptySnapshot())
+	return m
+}
+
+// route resolves a host against one committed snapshot. Requests that started
+// before a commit keep their handler and never see the new target or credentials.
+func (m *Manager) route(key, host string) *site {
+	snap := m.current.Load()
+	if snap == nil {
+		return nil
+	}
+	return snap.routes[key][host]
+}
+
+// Status reads the published snapshot without taking the apply lock, so a
+// 50-way status poll never waits behind an in-flight submission.
 func (m *Manager) Status() []Status {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	snap := m.current.Load()
 	out := []Status{}
+	if snap == nil {
+		return out
+	}
 	indexes := map[string]int{}
-	for _, g := range m.groups {
-		g.mu.RLock()
-		for _, s := range g.sites {
-			if index, ok := indexes[s.rule.ID]; ok {
-				out[index].Listening = out[index].Listening && g.listening
+	for key, sites := range snap.routes {
+		g := snap.groups[key]
+		live := g != nil && g.serving.Load()
+		ids := make([]string, 0, len(sites))
+		for _, s := range sites {
+			ids = append(ids, s.rule.ID)
+		}
+		slices.Sort(ids)
+		for _, id := range ids {
+			if index, ok := indexes[id]; ok {
+				out[index].Listening = out[index].Listening && live
 			} else {
-				indexes[s.rule.ID] = len(out)
-				out = append(out, Status{s.rule.ID, g.listening})
+				indexes[id] = len(out)
+				out = append(out, Status{id, live})
 			}
 		}
-		g.mu.RUnlock()
 	}
+	slices.SortFunc(out, func(a, b Status) int { return strings.Compare(a.ID, b.ID) })
 	return out
 }
 func (m *Manager) Apply(rules []Rule, save func() error) error {
@@ -437,7 +484,7 @@ func (m *Manager) Apply(rules []Rule, save func() error) error {
 	created := []*group{}
 	rollback := func() {
 		for _, g := range created {
-			g.listener.Close()
+			g.close()
 		}
 		for _, ss := range routes {
 			for _, s := range ss {
@@ -473,25 +520,31 @@ func (m *Manager) Apply(rules []Rule, save func() error) error {
 			certs[key] = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
 		}
 		if old := m.groups[key]; old != nil {
-			if old.rule.TLS != r.TLS {
-				rollback()
-				return fmt.Errorf("%s: 切换 HTTP/HTTPS 前请先关闭全局开关并提交", r.Name)
+			if old.serving.Load() && !old.closing {
+				if old.rule.TLS != r.TLS {
+					rollback()
+					return fmt.Errorf("%s: 切换 HTTP/HTTPS 前请先关闭全局开关并提交", r.Name)
+				}
+				next[key] = old
+				continue
 			}
-			next[key] = old
-			continue
+			// A previously crashed group may still hold its socket; release it
+			// before attempting to bind the replacement.
+			old.close()
 		}
 		listener, err := net.Listen(r.Network, r.address())
 		if err != nil {
 			rollback()
 			return fmt.Errorf("%s: 监听失败: %w", r.Name, err)
 		}
-		g := &group{rule: r, connections: map[net.Conn]bool{}, listening: true}
+		g := &group{manager: m, key: key, rule: r, connections: map[net.Conn]bool{}}
 		g.listener = trackedListener{listener, g}
 		if r.TLS {
 			g.listener = newMixedListener(g.listener, &tls.Config{MinVersion: tls.VersionTLS12, GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
-				g.mu.RLock()
-				defer g.mu.RUnlock()
-				return g.tlsConfig, nil
+				// Read the group's atomically swapped certificate rather than the
+				// shared snapshot: a TLS handshake already accepted must keep the
+				// credential it started with even if a commit lands mid-stream.
+				return g.cert.Load(), nil
 			}})
 		}
 		g.server = &http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20, BaseContext: func(net.Listener) context.Context { return context.Background() }}
@@ -504,34 +557,53 @@ func (m *Manager) Apply(rules []Rule, save func() error) error {
 			return err
 		}
 	}
+	// Prepare each group's certificate and representative rule before publishing
+	// the snapshot, so a request observing the new routes also sees the new TLS
+	// material. Rotated certificates still cover the same validated domains.
 	for key, g := range next {
-		g.mu.Lock()
-		old := g.sites
-		g.sites = routes[key]
-		g.tlsConfig = certs[key]
-		g.mu.Unlock()
-		for _, s := range old {
-			s.transport.CloseIdleConnections()
+		if c := certs[key]; c != nil {
+			g.cert.Store(c)
+		}
+		for _, s := range routes[key] {
+			g.rule = s.rule
+			break
 		}
 	}
-	for key, g := range m.groups {
+	// Mark newly bound sockets as serving before publishing the snapshot, so a
+	// status poll that observes the new routes always also observes them live.
+	// The sockets are already bound; Serve only starts accepting after the swap.
+	for _, g := range created {
+		g.done.Add(1)
+		g.setServing(true)
+	}
+	// Publish all route changes with one atomic swap: a request sees either the
+	// whole previous configuration or the whole new one.
+	previous := m.current.Swap(&snapshot{routes: routes, groups: next})
+	older := m.groups
+	m.groups = next
+	for _, g := range created {
+		helper.Info(helper.LogTypeWebService, "开始监听 %s", g.rule.address())
+		go func(g *group) {
+			defer g.done.Done()
+			err := g.server.Serve(g.listener)
+			g.setServing(false)
+			if err != nil && err != http.ErrServerClosed {
+				helper.Error(helper.LogTypeWebService, "监听异常: %v", err)
+			}
+		}(g)
+	}
+	for key, g := range older {
 		if next[key] != g {
 			g.close()
 			helper.Info(helper.LogTypeWebService, "停止监听 %s", g.rule.address())
 		}
 	}
-	m.groups = next
-	for _, g := range created {
-		helper.Info(helper.LogTypeWebService, "开始监听 %s", g.rule.address())
-		go func(g *group) {
-			err := g.server.Serve(g.listener)
-			g.mu.Lock()
-			g.listening = false
-			g.mu.Unlock()
-			if err != nil && err != http.ErrServerClosed {
-				helper.Error(helper.LogTypeWebService, "监听异常: %v", err)
+	if previous != nil {
+		for _, ss := range previous.routes {
+			for _, s := range ss {
+				s.transport.CloseIdleConnections()
 			}
-		}(g)
+		}
 	}
 	return nil
 }
@@ -539,10 +611,19 @@ func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.closed = true
-	for _, g := range m.groups {
+	groups := m.groups
+	m.groups = map[string]*group{}
+	previous := m.current.Swap(emptySnapshot())
+	for _, g := range groups {
 		g.close()
 	}
-	m.groups = map[string]*group{}
+	if previous != nil {
+		for _, ss := range previous.routes {
+			for _, s := range ss {
+				s.transport.CloseIdleConnections()
+			}
+		}
+	}
 }
 
 // ApplyCertificates resolves shared certificate IDs without persisting certificate material in rules.

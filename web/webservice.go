@@ -33,6 +33,9 @@ func (s *Server) WebServiceAPI(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	// The lock spans the whole request so a poll can never read a config that
+	// was persisted but not yet published, or vice versa. Status reads the live
+	// snapshot, so the reported listening state always matches what serves traffic.
 	s.webServiceMu.Lock()
 	defer s.webServiceMu.Unlock()
 	conf, err := s.configRepo.Load()
