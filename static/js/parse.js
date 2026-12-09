@@ -107,8 +107,12 @@ async function setValue() {
     }
 
     let response;
+    let httpStatus = 0;
+    let retryAfter = null;
     try {
         const request = await fetch("/video/share/url/parse?url=" + encodeURIComponent(data));
+        httpStatus = request.status;
+        retryAfter = request.headers.get("Retry-After");
         response = await request.json();
     } catch {
         showTextSnackbar("解析请求失败，请稍后重试");
@@ -118,8 +122,20 @@ async function setValue() {
     if (response?.code === 200 && response.data) {
         renderParseResult(response.data);
         showTextSnackbar("解析成功");
+        return;
+    }
+
+    // 新的准入/停机中间件可能返回 v1 错误信封（HTTP 429/503），
+    // 旧路由业务失败仍为 HTTP 200 + code:201。
+    const apiMessage = typeof response?.error?.message === "string" ? response.error.message : "";
+    const legacyDetail = typeof response?.msg === "string" ? response.msg : "";
+    const detail = apiMessage || legacyDetail;
+    if (httpStatus === 429 || response?.error?.code === "RATE_LIMITED") {
+        const wait = retryAfter ? `（建议 ${retryAfter} 秒后重试）` : "";
+        showTextSnackbar("请求过于频繁，同一 IP 并发解析已达上限" + wait + (detail ? "：" + detail : ""), 6000);
+    } else if (httpStatus === 503 || response?.error?.code === "SERVICE_SHUTTING_DOWN") {
+        showTextSnackbar("服务正在停机维护，解析请求已被排空取消，请稍后重试" + (detail ? "：" + detail : ""), 6000);
     } else {
-        const detail = typeof response?.msg === "string" ? response.msg : "";
         showTextSnackbar("解析失败，视频不存在或者链接不正确" + (detail ? "：" + detail : ""));
     }
 }

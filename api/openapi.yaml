@@ -30,6 +30,29 @@ paths:
                   platforms:
                     type: integer
                     example: 23
+                  draining:
+                    type: boolean
+                    description: 是否处于停机排空状态（排空期间解析接口返回 503，本接口仍可用）
+                    example: false
+                  concurrency:
+                    type: object
+                    description: 按来源 IP 隔离的并发准入观测指标
+                    properties:
+                      max_per_ip:
+                        type: integer
+                        example: 200
+                      active_total:
+                        type: integer
+                        example: 12
+                      tracked_ips:
+                        type: integer
+                        example: 3
+                      admitted_total:
+                        type: integer
+                        example: 1024
+                      rejected_total:
+                        type: integer
+                        example: 7
 
   /api/v1/platforms:
     get:
@@ -94,12 +117,28 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "429":
-          description: 请求过于频繁
+          description: 限流。包含两类：按 IP 的请求频率（RATE_LIMIT_RPM 令牌桶），
+            以及按来源 IP 的在途并发数准入（PARSE_MAX_CONCURRENCY_PER_IP，
+            超额立即拒绝、不排队）。响应带 Retry-After 建议等待秒数。
           headers:
             Retry-After:
               schema:
                 type: integer
               description: 建议等待秒数
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: 服务正在停机排空：收到停机信号后不再接受新的解析请求，
+            排空窗口（SHUTDOWN_DRAIN_TIMEOUT，上限 5s）结束后仍未完成的
+            在途请求被取消并返回本错误；健康检查、平台列表与静态资源在
+            排空期间仍可用。
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: 建议重试等待秒数
           content:
             application/json:
               schema:
@@ -160,12 +199,23 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "429":
-          description: 请求过于频繁
+          description: 请求过于频繁（按 IP 频率或按 IP 在途并发准入），带 Retry-After
           headers:
             Retry-After:
               schema:
                 type: integer
               description: 建议等待秒数
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: 服务停机排空期间拒绝新请求或取消超时在途请求
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: 建议重试等待秒数
           content:
             application/json:
               schema:
@@ -241,6 +291,7 @@ components:
                 - PARSE_FAILED
                 - UNAUTHORIZED
                 - RATE_LIMITED
+                - SERVICE_SHUTTING_DOWN
                 - INTERNAL_ERROR
             message:
               type: string

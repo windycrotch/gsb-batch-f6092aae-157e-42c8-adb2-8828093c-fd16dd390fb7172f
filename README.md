@@ -92,6 +92,35 @@ go run main.go serve
 
 Basic Auth 的两个环境变量同时留空时允许公开访问，仅配置其中一项时服务拒绝启动。单次解析的上游请求共享 30 秒时限，每个上游响应解压后最多 16 MiB。HTTP 客户端断开时会取消对应的上游请求。解析失败时，API 返回固定提示以保护上游地址和凭据。
 
+### 并发准入、生命周期与优雅停机
+
+解析接口（`/api/v1/parse*` 与旧版 `/video/*/parse`）具备两层按来源 IP 隔离的准入：
+
+- **频率限流**：`RATE_LIMIT_RPM`（默认 60）令牌桶，`RATE_LIMIT_BURST`（默认 1，保持严格匀速）控制突发容量；超限返回 `429 RATE_LIMITED` 与 `Retry-After`。
+- **在途并发准入**：`PARSE_MAX_CONCURRENCY_PER_IP`（默认 200）限制同一来源 IP 同时进行的解析请求数。超额请求**立即**返回 `429 RATE_LIMITED` 与 `Retry-After`（默认建议 1 秒），不排队等待；计数按 IP 独立，一个 IP 被限流不影响其他 IP；请求结束（含客户端断开、异常）后槽位立即释放，IP 计数键在归零时删除，长时间运行不会因历史 IP 累积内存。
+
+每个解析请求绑定同一个可取消生命周期：客户端断开连接，或服务停机排空窗口到期，都会取消派生上下文并传播到上游 HTTP 请求（resty 请求随 context 取消、连接释放）；上游取消后不会再向客户端写入成功响应。
+
+收到 `SIGINT`（Ctrl+C）或 `SIGTERM`（容器 `docker stop`）后：
+
+1. 解析路由立即停止接受新请求，返回 `503 SERVICE_SHUTTING_DOWN`（带 `Retry-After`）；
+2. 给在途解析请求一个有限排空窗口 `SHUTDOWN_DRAIN_TIMEOUT`（支持 `500ms`/`2s`  duration 或纯整数秒，默认 `5s`，上限钳制为 `5s`）；窗口内完成的请求正常返回；
+3. 窗口结束仍未完成的请求被取消上游并收到明确的 `503 SERVICE_SHUTTING_DOWN`，随后进程在约 1 秒内退出；
+4. 排空期间 `/api/v1/health`、`/api/v1/platforms` 与 `/static/` 静态资源始终可用，且不受并发准入限制。健康检查响应额外包含 `concurrency`（各 IP 上限、当前在途总数、跟踪 IP 数、累计准入/拒绝）与 `draining` 观测字段。
+
+压测参考（200 并发、上游模拟 50ms）：被准入请求 P95 ≤ 300ms、P99 ≤ 800ms，被限流请求 20ms 内返回；可运行 `go test -run TestPerformanceBudget -v ./cmd/...` 与 `go test -bench BenchmarkParseConcurrency -benchmem -count=3 ./cmd/...` 复现。
+
+```bash
+# 调高单 IP 在途并发上限以适配高并发压测；RATE_LIMIT_BURST 调大令牌桶突发，
+# 避免严格 burst=1 的频率层在 200 同时请求时先于并发门控大面积拒绝。
+export PARSE_MAX_CONCURRENCY_PER_IP=200
+export RATE_LIMIT_RPM=100000
+export RATE_LIMIT_BURST=200
+# 缩短停机排空窗口以便快速验证
+export SHUTDOWN_DRAIN_TIMEOUT=500ms
+go run main.go serve
+```
+
 ### 抖音原生详情后备（可选）
 
 抖音分享页未内嵌作品详情时，解析器会请求抖音官方 Web 详情接口。部署者可配置自己账号的完整 Cookie 请求头以启用该后备路径：

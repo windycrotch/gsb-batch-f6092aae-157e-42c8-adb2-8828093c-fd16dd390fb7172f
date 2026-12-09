@@ -15,7 +15,15 @@ var (
 
 func sendLegacyResponse(c *gin.Context, data *parser.VideoParseInfo, err error) {
 	if err != nil {
-		c.JSON(200, gin.H{"code": 201, "msg": parseErrorMessage(err)})
+		msg := parseErrorMessage(err)
+		// 旧路由保持 HTTP 200 + code:201 的兼容约定，但停机排空取消时
+		// 给出明确的中文失败原因，避免用户只看到笼统的解析失败。
+		if v, ok := c.Get(lifecycleContextKey); ok {
+			if life, ok := v.(*parseLifecycle); ok && life.drainDeadlineReached() {
+				msg = "服务正在停机排空，解析请求未在排空窗口内完成，已取消上游请求，请稍后重试"
+			}
+		}
+		c.JSON(200, gin.H{"code": 201, "msg": msg})
 		return
 	}
 	c.JSON(200, gin.H{"code": 200, "msg": "解析成功", "data": data})
@@ -109,8 +117,7 @@ func v1ParseURLHandler(c *gin.Context) {
 
 	info, err := parseVideoShareURL(c.Request.Context(), rawURL)
 	if err != nil {
-		status, code := classifyParseError(err)
-		sendError(c, status, code, parseErrorMessage(err))
+		sendParseError(c, err)
 		return
 	}
 	sendSuccess(c, info)
@@ -132,8 +139,7 @@ func v1ParseIDHandler(c *gin.Context) {
 
 	parseInfo, err := parseVideoID(c.Request.Context(), source, videoID)
 	if err != nil {
-		status, code := classifyParseError(err)
-		sendError(c, status, code, parseErrorMessage(err))
+		sendParseError(c, err)
 		return
 	}
 	sendSuccess(c, parseInfo)

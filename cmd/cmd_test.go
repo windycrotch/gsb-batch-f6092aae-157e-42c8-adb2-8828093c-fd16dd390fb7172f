@@ -7,16 +7,33 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/wujunwei928/parse-video/parser"
 )
+
+// resetCommandFlags 将命令树（含根命令与所有子命令）的 flag 恢复为注册默认值。
+// rootCmd/parseCmd 等是包级单例，executeSubcommand 会重复 Execute；pflag 不会
+// 自动重置本次未出现的 flag，上一个用例设置的 --file 等值会残留到后续用例，
+// 在 go test -count=N（或 -bench -count=N）的第 2+ 轮触发串扰。
+func resetCommandFlags(cmd *cobra.Command) {
+	cmd.Flags().VisitAll(func(f *pflag.Flag) {
+		_ = f.Value.Set(f.DefValue)
+	})
+	for _, sub := range cmd.Commands() {
+		resetCommandFlags(sub)
+	}
+}
 
 // executeSubcommand 通过 rootCmd 执行子命令，避免直接调用子命令导致 rootCmd.RunE 被触发
 func executeSubcommand(args ...string) (string, error) {
 	buf := new(bytes.Buffer)
+	resetCommandFlags(rootCmd)
 	rootCmd.SetOut(buf)
 	rootCmd.SetErr(buf)
 	rootCmd.SetArgs(args)
-	// 每次执行前重置 port flag 避免串测试
+	// 每次执行前重置 port flag 避免串测试（resetCommandFlags 已恢复默认 8080，
+	// 这里显式设置以保持历史行为）。
 	rootCmd.Flags().Set("port", "8080")
 	err := rootCmd.Execute()
 	return buf.String(), err
