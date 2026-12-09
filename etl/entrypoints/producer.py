@@ -82,6 +82,22 @@ def main() -> None:
             batch_size=settings.etl.parquet_batch_size,
         )
 
+        # Per-shard checkpoint ledger: batches completed by a previous
+        # run are skipped, so replaying the same shard converges to the
+        # first run's counts instead of inflating them.
+        from etl.application.ingestion.checkpoint import FileBatchCheckpointStore
+
+        checkpoint_store = FileBatchCheckpointStore(
+            checkpoint_dir=settings.etl.checkpoint_dir,
+            source_file=reader.source_file,
+        )
+        if checkpoint_store.completed_count() > 0:
+            logger.info(
+                "Resuming shard: %d batches already completed",
+                checkpoint_store.completed_count(),
+                extra={"source_file": reader.source_file},
+            )
+
         service = IngestionService(
             reader=reader,
             domain_service=domain_service,
@@ -90,6 +106,8 @@ def main() -> None:
             topic=settings.kafka.topic,
             shutdown_handler=handler,
             validation_service=ValidationService(),
+            checkpoint_store=checkpoint_store,
+            flush_per_batch=settings.etl.flush_per_batch,
         )
 
         summary = service.run()

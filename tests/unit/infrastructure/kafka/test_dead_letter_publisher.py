@@ -75,3 +75,74 @@ def test_send_writes_to_kafka_and_disk(mock_write, publisher):
 
     publisher._producer.produce.assert_called_once()
     mock_write.assert_called_once()
+
+
+# send_batch: batched Kafka flush + one atomic disk file per batch
+def test_send_batch_flushes_kafka_once(publisher):
+    records = [_make_record() for _ in range(50)]
+
+    publisher.send_batch(records)
+
+    assert publisher._producer.produce.call_count == 50
+    # One flush for the whole batch, not one per record.
+    publisher._producer.flush.assert_called_once()
+
+
+def test_send_batch_writes_one_disk_file_per_batch(publisher, tmp_path):
+    from etl.utils.compression import list_rejected_files, read_jsonl_gz
+
+    records = [_make_record() for _ in range(20)]
+
+    publisher.send_batch(records)
+
+    files = list_rejected_files(tmp_path)
+    assert len(files) == 1
+    assert len(read_jsonl_gz(files[0])) == 20
+
+
+def test_send_batch_disk_write_is_idempotent_on_replay(publisher, tmp_path):
+    """Re-sending the same batch rewrites the file, never appends."""
+    from etl.utils.compression import list_rejected_files, read_jsonl_gz
+
+    records = [_make_record() for _ in range(20)]
+
+    publisher.send_batch(records)
+    publisher.send_batch(records)  # replay of the same batch
+
+    files = list_rejected_files(tmp_path)
+    assert len(files) == 1
+    assert len(read_jsonl_gz(files[0])) == 20
+
+
+def test_send_batch_groups_records_by_batch_id(publisher, tmp_path):
+    from etl.domain.dead_letter.models import DeadLetterRecord, DeadLetterStage
+    from etl.utils.compression import list_rejected_files
+
+    records = [
+        DeadLetterRecord(
+            original_record={"x": 1},
+            error_message="boom",
+            error_type="ValueError",
+            stage=DeadLetterStage.VALIDATION,
+            batch_id=f"batch-{i % 2}",
+            source_file="trips.parquet",
+        )
+        for i in range(10)
+    ]
+
+    publisher.send_batch(records)
+
+    assert len(list_rejected_files(tmp_path)) == 2
+
+
+def test_send_batch_empty_is_noop(publisher):
+    publisher.send_batch([])
+    publisher._producer.produce.assert_not_called()
+
+
+def test_send_batch_never_raises_when_disk_fails(publisher):
+    with patch(
+        "etl.infrastructure.kafka.dead_letter_publisher.write_jsonl_gz_atomic",
+        side_effect=OSError("disk full"),
+    ):
+        publisher.send_batch([_make_record()])  # must not raise

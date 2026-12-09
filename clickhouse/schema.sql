@@ -96,3 +96,16 @@ ENGINE = ReplacingMergeTree(ingested_at)
 PARTITION BY toYYYYMM(pickup_datetime)
 ORDER BY (pickup_datetime, vendor_id, trip_id)
 SETTINGS index_granularity = 8192;
+
+-- Applied-batch ledger (consumer exactly-once chain).
+-- See migrations/003_processed_batches.sql for rationale.
+
+CREATE TABLE IF NOT EXISTS taxi.processed_batches
+(
+    batch_id    String,
+    row_count   UInt32,
+    source      LowCardinality(String),
+    applied_at  DateTime DEFAULT now()
+)
+ENGINE = ReplacingMergeTree(applied_at)
+ORDER BY batch_id;

@@ -322,13 +322,21 @@ def test_consume_batches_stops_when_shutdown_requested(MockConsumer):
 
 
 @patch("etl.infrastructure.kafka.consumer.Consumer")
-def test_consume_batches_batch_id_unique_across_batches(MockConsumer):
+def test_consume_batches_batch_id_deterministic_for_identical_content(MockConsumer):
+    """
+    Batches with identical row content must get identical batch_ids.
+
+    The consumer derives batch_ids from row content so that a Kafka
+    replay of the same messages produces a batch the applied-batch
+    ledger recognises as already processed -- this is what stops a
+    replayed batch from being counted twice.
+    """
     from etl.infrastructure.kafka.consumer import KafkaConsumerAdapter
 
     instance = MagicMock()
     row = {"trip_id": "abc"}
 
-    # Two full batches of size 2
+    # Two full batches of size 2 with identical content
     instance.poll.side_effect = [
         _json_msg(row),
         _json_msg(row),  # batch 1
@@ -347,4 +355,31 @@ def test_consume_batches_batch_id_unique_across_batches(MockConsumer):
     size_2_batches = [b for b in batches if b.size == 2]
 
     if len(size_2_batches) >= 2:
-        assert size_2_batches[0].batch_id != size_2_batches[1].batch_id
+        assert size_2_batches[0].batch_id == size_2_batches[1].batch_id
+
+
+@patch("etl.infrastructure.kafka.consumer.Consumer")
+def test_consume_batches_batch_id_differs_for_different_content(MockConsumer):
+    from etl.infrastructure.kafka.consumer import KafkaConsumerAdapter
+
+    instance = MagicMock()
+
+    instance.poll.side_effect = [
+        _json_msg({"trip_id": "a"}),
+        _json_msg({"trip_id": "b"}),  # batch 1
+        _json_msg({"trip_id": "c"}),
+        _json_msg({"trip_id": "d"}),  # batch 2
+        None,
+    ]
+    MockConsumer.return_value = instance
+
+    handler = _handler_stops_after(5)
+    adapter = KafkaConsumerAdapter(
+        "localhost:9092", "g", "t", batch_size=2, batch_timeout_seconds=60
+    )
+
+    batches = list(adapter.consume_batches(handler))
+    size_2_batches = [b for b in batches if b.size == 2]
+
+    assert len(size_2_batches) >= 2
+    assert size_2_batches[0].batch_id != size_2_batches[1].batch_id

@@ -54,6 +54,17 @@ batch_size_histogram = Histogram(
     buckets=[50, 100, 250, 500, 1000, 2500, 5000],
 )
 
+# Batches skipped because a ledger proved they were already completed.
+# reason="checkpoint": producer-side shard replay skipped a completed batch.
+# reason="ledger":     consumer-side applied-batch ledger skip on Kafka replay.
+# A rising value during a replay is expected and healthy -- it means
+# already-done work is NOT being counted twice.
+batches_skipped_total = Counter(
+    "batches_skipped_total",
+    "Total number of batches skipped as already completed during replay",
+    labelnames=["reason"],  # "checkpoint" | "ledger"
+)
+
 # DLQ replay
 dlq_replay_recovered_total = Counter(
     "dlq_replay_recovered_total",

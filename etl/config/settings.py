@@ -70,6 +70,17 @@ class KafkaSettings(BaseSettings):
         ge=1,
         description="Max seconds to wait before flushing an incomplete batch.",
     )
+    drain_timeout_seconds: int = Field(
+        default=10,
+        alias="KAFKA_DRAIN_TIMEOUT_SECONDS",
+        ge=1,
+        le=300,
+        description=(
+            "Max seconds after a stop signal during which the consumer still "
+            "persists remaining batches. Batches not persisted within this "
+            "budget are left uncommitted and replay on restart."
+        ),
+    )
 
 
 class ClickHouseSettings(BaseSettings):
@@ -131,6 +142,23 @@ class ETLSettings(BaseSettings):
     rejected_dir: Path = Field(
         default=Path("data/rejected"),
         alias="REJECTED_DIR",
+    )
+    checkpoint_dir: Path = Field(
+        default=Path("data/checkpoints"),
+        alias="CHECKPOINT_DIR",
+        description=(
+            "Directory for per-shard batch checkpoint ledgers. Completed "
+            "batches recorded here are skipped on shard replay."
+        ),
+    )
+    flush_per_batch: bool = Field(
+        default=True,
+        alias="INGEST_FLUSH_PER_BATCH",
+        description=(
+            "Flush the Kafka producer after each batch before marking the "
+            "batch checkpoint. Guarantees a checkpointed batch's messages "
+            "are broker-acknowledged. Disable only for ad-hoc runs."
+        ),
     )
     parquet_batch_size: int = Field(
         default=1000,

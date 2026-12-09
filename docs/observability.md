@@ -103,6 +103,14 @@ Rows per accumulated batch. Use to tune `KAFKA_BATCH_SIZE` against observed thro
 histogram_quantile(0.50, rate(batch_size_rows_bucket[5m]))  # median batch size
 ```
 
+**`batches_skipped_total{reason}`** — Counter
+
+Batches skipped because a ledger proved they were already completed — `reason="checkpoint"` on the producer (shard replay skips a checkpointed batch), `reason="ledger"` on the consumer (Kafka replay of an already-applied batch). A rising value during a replay is expected and healthy: it means already-done work is not being counted twice. A rising value outside a replay window warrants investigation.
+
+```promql
+sum by (reason) (increase(batches_skipped_total[5m]))
+```
+
 **`dlq_replay_recovered_total`** / **`dlq_replay_failed_total`** — Counters
 
 Outcomes from `replay_dlq.sh` runs.

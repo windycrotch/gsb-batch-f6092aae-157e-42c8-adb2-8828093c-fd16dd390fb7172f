@@ -5,10 +5,21 @@ Reads accumulated trip batches from the Kafka topic, inserts them
 into ClickHouse, and commits offsets only after a confirmed insert.
 
 Exactly-once semantics:
-  - Kafka offset advances only after ClickHouse insert succeeds.
+  - Each accumulated batch gets a deterministic, content-derived batch_id.
+  - Before inserting, the applied-batch ledger (taxi.processed_batches)
+    is checked: an already-applied batch is skipped, not re-counted.
+  - Kafka offset advances only after insert + ledger mark succeed.
   - If insert fails: no commit, same batch replayed on restart.
-  - If process dies after insert but before commit: batch replayed,
-    ReplacingMergeTree on trip_id deduplicates the re-insert.
+  - If the process dies after insert but before commit: the replayed
+    batch is recognised by the ledger (or deduplicated by
+    ReplacingMergeTree on trip_id in the residual crash window).
+
+Graceful shutdown with drain deadline:
+  - On SIGTERM/SIGINT the current batch is finished (persisted +
+    committed) and the accumulator's final partial batch is drained.
+  - KAFKA_DRAIN_TIMEOUT_SECONDS (default 10) bounds the drain. Batches
+    not persisted within the budget are left UNCOMMITTED -- never
+    half-committed -- and replay on the next start.
 
 Startup sequence:
   1. lifecycle.startup("consumer") -- logging, tracing, ClickHouse, zones, Kafka consumer
@@ -25,11 +36,13 @@ from __future__ import annotations
 import logging
 import sys
 
+from etl.application.ingestion.persist_batch import BatchPersistHandler
 from etl.config.settings import get_settings
 from etl.domain.trip.repositories import TripRepository
+from etl.infrastructure.clickhouse.batch_ledger import ClickHouseBatchLedger
 from etl.infrastructure.kafka.consumer import KafkaConsumerAdapter
 from etl.infrastructure.monitoring.kafka_lag import KafkaLagMonitor
-from etl.infrastructure.monitoring.metrics import batch_size_histogram, trips_persisted_total
+from etl.runtime.consume_loop import run_consume_loop
 from etl.runtime.lag_monitor_loop import LagMonitorLoop
 from etl.runtime.lifecycle import AppComponents, shutdown, startup
 from etl.runtime.shutdown import ShutdownHandler
@@ -66,7 +79,15 @@ def main() -> None:
             raise RuntimeError("startup() did not initialize Kafka consumer")
         consumer_adapter: KafkaConsumerAdapter = components.kafka_consumer
 
+        if components.clickhouse_client is None:
+            raise RuntimeError("startup() did not initialize ClickHouse client")
+
         trip_repository = _build_trip_repository(components)
+        batch_ledger = ClickHouseBatchLedger(client=components.clickhouse_client)
+        persist_handler = BatchPersistHandler(
+            repository=trip_repository,
+            ledger=batch_ledger,
+        )
 
         # Kafka lag monitoring runs continuously in its own background
         # thread rather than being tied to the batch-processing loop below,
@@ -85,52 +106,23 @@ def main() -> None:
         # consume_batches() loop cleanly via the shutdown flag.
         handler.register_callback(lambda: logger.info("Shutdown flag set, finishing current batch"))
 
-        total_batches = 0
-        total_rows = 0
-
-        for batch in consumer_adapter.consume_batches(handler):
-            try:
-                trip_repository.save_batch_from_dicts(batch.rows)
-
-                # Batch size and processed-trip count are only recorded once
-                # persistence is confirmed -- a failed insert must not
-                # inflate throughput metrics for a batch that will replay.
-                batch_size_histogram.observe(batch.size)
-                trips_persisted_total.inc(batch.size)
-
-                # Offset advances only here -- after confirmed insert.
-                consumer_adapter.commit()
-
-                total_batches += 1
-                total_rows += batch.size
-
-                logger.info(
-                    "Batch persisted",
-                    extra={
-                        "batch_id": batch.batch_id,
-                        "size": batch.size,
-                        "total_batches": total_batches,
-                        "total_rows": total_rows,
-                    },
-                )
-
-            except Exception as exc:
-                # Insert failed. Do NOT commit. Log and let Kafka replay
-                # the batch on restart. If this is a persistent failure
-                # (e.g. schema mismatch), it will loop until fixed.
-                logger.error(
-                    "Failed to persist batch -- offset not committed, will replay: %s",
-                    exc,
-                    exc_info=True,
-                    extra={"batch_id": batch.batch_id, "size": batch.size},
-                )
-                # Signal shutdown so the process restarts cleanly
-                # rather than looping on a broken insert indefinitely.
-                handler.request_shutdown()
+        stats = run_consume_loop(
+            batches=consumer_adapter.consume_batches(handler),
+            persist=persist_handler.handle,
+            commit=consumer_adapter.commit,
+            shutdown_handler=handler,
+            drain_timeout_seconds=settings.kafka.drain_timeout_seconds,
+        )
 
         logger.info(
             "Consumer finished",
-            extra={"total_batches": total_batches, "total_rows": total_rows},
+            extra={
+                "batches_applied": stats.batches_applied,
+                "batches_skipped": stats.batches_skipped,
+                "batches_failed": stats.batches_failed,
+                "batches_abandoned": stats.batches_abandoned,
+                "rows_persisted": stats.rows_persisted,
+            },
         )
 
     except KeyboardInterrupt:

@@ -230,7 +230,13 @@ def test_run_dead_letters_schema_rejected_rows():
         schema_invalid=[(bad_row, "missing pickup_datetime")],
     )
     service.run()
-    dl_service.send.assert_called_once()
+    # Schema rejects are dead-lettered together with the batch's domain
+    # rejects in a single send_batch call (batched DLQ write).
+    dl_service.send_batch.assert_called_once()
+    records = dl_service.send_batch.call_args[0][0]
+    assert len(records) == 1
+    assert records[0].original_record == bad_row
+    assert records[0].error_type == "SchemaValidationError"
 
 
 def test_run_counts_schema_rejected_in_summary():

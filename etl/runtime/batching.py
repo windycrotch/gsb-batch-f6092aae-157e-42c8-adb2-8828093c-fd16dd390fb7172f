@@ -1,10 +1,42 @@
 from __future__ import annotations
 
+import hashlib
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+
+from etl.utils.json import dumps
+
+
+def compute_content_batch_id(rows: list[dict[str, Any]]) -> str:
+    """
+    Derive a deterministic batch_id from the rows themselves.
+
+    The consumer accumulates Kafka messages into batches whose boundaries
+    depend on timing (size threshold vs. timeout). A random batch_id per
+    flush means a Kafka replay of the SAME messages looks like a new
+    batch and gets counted twice. Hashing the content instead means:
+
+      - Same rows re-accumulated after a crash -> same batch_id -> the
+        batch ledger recognises the batch as already applied and skips it.
+      - Different rows -> different batch_id (SHA-256).
+
+    Rows are keyed by trip_id when present (the common case: trip dicts
+    serialised by the producer). Rows without a trip_id fall back to
+    their canonical JSON (sorted keys) so the hash stays deterministic
+    for arbitrary payloads.
+    """
+    h = hashlib.sha256()
+    for row in rows:
+        key = row.get("trip_id")
+        if key is None:
+            key = dumps(row, sort_keys=True)
+        h.update(str(key).encode("utf-8"))
+        h.update(b"\x00")
+    return h.hexdigest()
 
 
 @dataclass
@@ -56,10 +88,12 @@ class BatchAccumulator:
         max_size: int,
         max_wait_seconds: int,
         source: str = "kafka",
+        batch_id_factory: Callable[[list[dict[str, Any]]], str] | None = None,
     ) -> None:
         self._max_size = max_size
         self._max_wait_seconds = max_wait_seconds
         self._source = source
+        self._batch_id_factory = batch_id_factory
         self._rows: list[dict[str, Any]] = []
         self._last_flush_at: float = time.monotonic()
         self._current_batch_id: str = self._new_batch_id()
@@ -84,15 +118,23 @@ class BatchAccumulator:
         """
         Return the accumulated rows as a batch and reset the accumulator.
 
-        The batch carries the current batch_id so all downstream log lines
-        and ClickHouse rows share the same correlation ID.
+        The batch carries a batch_id so all downstream log lines
+        and ClickHouse rows share the same correlation ID. When a
+        batch_id_factory was supplied, the id is derived from the
+        flushed rows (deterministic across replays); otherwise a
+        fresh random UUID is used.
 
         Calling flush() on an empty accumulator is safe -- it returns an
         empty batch and resets the timeout.
         """
+        batch_id = (
+            self._batch_id_factory(list(self._rows))
+            if self._batch_id_factory is not None
+            else self._current_batch_id
+        )
         batch = AccumulatedBatch(
             rows=list(self._rows),
-            batch_id=self._current_batch_id,
+            batch_id=batch_id,
             source=self._source,
         )
         self._rows.clear()

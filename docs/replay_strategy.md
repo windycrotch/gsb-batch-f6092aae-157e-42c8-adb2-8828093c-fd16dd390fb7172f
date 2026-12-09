@@ -1,5 +1,41 @@
 # Replay Strategy
 
+## The Batch as the Minimal Replayable Unit
+
+Everything in this document rests on one invariant: **a batch is either
+fully done or fully not done**. There is no observable half-batch.
+
+- **Producer side** — each Parquet batch gets a *deterministic* batch_id:
+  `uuid5(source_file, batch_seq)`. Re-reading the same shard with the
+  same batch size always reproduces the same batch_ids. When a batch
+  finishes (validated, published, flushed, dead-lettered), it is recorded
+  in a per-shard checkpoint ledger (`data/checkpoints/<shard>.checkpoints.json`).
+  On replay, checkpointed batches are skipped entirely — not re-validated,
+  not re-published, not re-dead-lettered — so replaying a shard N times
+  yields exactly the first run's effective trip and DLQ counts.
+- **Consumer side** — each accumulated Kafka batch gets a *content-derived*
+  batch_id (SHA-256 over the rows' trip_ids). After the rows are inserted
+  into `taxi.trips`, the batch_id is recorded in `taxi.processed_batches`
+  and only then is the Kafka offset committed. A replayed batch whose id
+  is already in the ledger is skipped (offset committed, no re-insert),
+  so replays never double-count trips or metrics.
+- **Crash windows** — ClickHouse has no multi-table transactions, so the
+  ordering is always *insert rows → mark ledger → commit offset*. A crash
+  between insert and ledger-mark replays the insert, which converges via
+  `ReplacingMergeTree` on the deterministic `trip_id`. A crash between
+  ledger-mark and offset-commit is fully absorbed by the ledger check.
+- **Stop signals** — the in-flight batch always runs to completion
+  (persist + commit). Remaining batches drain until
+  `KAFKA_DRAIN_TIMEOUT_SECONDS` (default 10) measured from the signal;
+  anything left after the deadline stays *uncommitted* and replays on
+  the next start. A batch is never half-committed.
+- **Bad records** — every rejected record keeps its raw content,
+  `batch_id`, and `source_file`, and goes to the DLQ (Kafka topic +
+  `data/rejected/<batch_id>.jsonl.gz`). DLQ writes are batched per
+  pipeline batch (one Kafka flush, one atomic disk file) so a 20%-bad
+  batch does not pay per-record I/O, and valid records in the same
+  batch are never discarded because of their neighbours.
+
 ## Why Replay Exists
 
 The pipeline has two categories of failure:
@@ -23,6 +59,9 @@ Every `InvalidTripDetected` event produces a `DeadLetterRecord` written to two d
 **Disk** (`data/rejected/<batch_id>.jsonl.gz`)
 - Gzip-compressed JSON Lines
 - One file per `batch_id` (correlation ID)
+- Written atomically in overwrite mode per batch (temp file + rename):
+  replaying a batch rewrites identical content instead of appending
+  duplicates, and a crash never leaves a torn gzip stream
 - For human inspection and `replay_dlq.sh`
 
 Both writes are independent. A Kafka outage does not prevent the disk write. The disk file is the primary replay source because it does not require a Kafka consumer group and survives broker failure.

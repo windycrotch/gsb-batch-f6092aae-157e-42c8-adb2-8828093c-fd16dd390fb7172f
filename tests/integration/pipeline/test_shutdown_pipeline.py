@@ -25,6 +25,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from etl.runtime.shutdown import ShutdownHandler
+from tests.integration.conftest import requires_kafka
 
 pytestmark = [pytest.mark.integration]
 
@@ -275,6 +276,7 @@ def test_shutdown_callback_exception_does_not_prevent_flag():
 
 
 # Consumer loop shutdown with real Kafka
+@requires_kafka
 def test_consumer_shutdown_flushes_consumed_partial_batch(settings, kafka_producer):
     """
     Publish messages to Kafka with a consumer whose batch_size is larger

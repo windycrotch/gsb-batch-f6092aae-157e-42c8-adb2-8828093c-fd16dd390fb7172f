@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import gzip
 import logging
 from collections.abc import Iterator
@@ -29,6 +30,46 @@ def write_jsonl_gz(records: list[JSONDict], path: Path) -> None:
 
     logger.debug(
         "Wrote records to compressed file",
+        extra={"path": str(path), "count": len(records)},
+    )
+
+
+def write_jsonl_gz_atomic(records: list[JSONDict], path: Path) -> None:
+    """
+    Write records to a gzip-compressed JSON Lines file atomically, replacing
+    any existing content.
+
+    Unlike write_jsonl_gz() (append mode), this writes the full record set to
+    a temporary file and os.replace()es it over the target. Two properties
+    result:
+
+      - Idempotent replay: re-writing the same batch's records converges to
+        the same file content instead of appending duplicates.
+      - No torn files: a crash mid-write leaves either the old file or the
+        new file, never a half-written gzip stream.
+
+    Creates the parent directory if it does not exist.
+    """
+    import os
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as raw, gzip.open(raw, "wt", encoding="utf-8") as f:
+            for record in records:
+                f.write(dumps(record) + "\n")
+        os.replace(tmp_name, path)
+    except BaseException:
+        # Clean up the temp file so a failed write never leaves debris
+        # that a later list_rejected_files() glob could pick up.
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+    logger.debug(
+        "Atomically wrote records to compressed file",
         extra={"path": str(path), "count": len(records)},
     )
 

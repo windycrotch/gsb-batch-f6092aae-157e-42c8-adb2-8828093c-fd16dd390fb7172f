@@ -7,7 +7,7 @@ from confluent_kafka import Consumer, KafkaError, KafkaException, Message
 
 from etl.config.settings import get_settings
 from etl.infrastructure.kafka.serializer import KafkaSerializer
-from etl.runtime.batching import AccumulatedBatch, BatchAccumulator
+from etl.runtime.batching import AccumulatedBatch, BatchAccumulator, compute_content_batch_id
 from etl.runtime.shutdown import ShutdownHandler
 
 logger = logging.getLogger(__name__)
@@ -48,6 +48,7 @@ class KafkaConsumerAdapter:
         topic: str,
         batch_size: int | None = None,
         batch_timeout_seconds: int | None = None,
+        deterministic_batch_ids: bool = True,
     ) -> None:
         settings = get_settings()
         self._topic = topic
@@ -56,6 +57,10 @@ class KafkaConsumerAdapter:
             max_size=batch_size or settings.kafka.batch_size,
             max_wait_seconds=batch_timeout_seconds or settings.kafka.batch_timeout_seconds,
             source="kafka",
+            # Content-derived batch_ids make a Kafka replay of the same
+            # messages recognisable to the applied-batch ledger, so an
+            # already-persisted batch is skipped instead of re-counted.
+            batch_id_factory=compute_content_batch_id if deterministic_batch_ids else None,
         )
         self._consumer = Consumer(
             {

@@ -51,6 +51,8 @@ data/raw/*
 !data/raw/.gitkeep
 data/rejected/*
 !data/rejected/.gitkeep
+data/checkpoints/*
+!data/checkpoints/.gitkeep
 
 # Logs
 *.log

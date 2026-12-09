@@ -12,6 +12,7 @@ from etl.utils.compression import (
     read_jsonl_gz,
     rejected_file_path,
     write_jsonl_gz,
+    write_jsonl_gz_atomic,
 )
 
 
@@ -277,3 +278,44 @@ def test_list_rejected_files_with_actual_content(tmp_path):
     result = list_rejected_files(tmp_path)
     assert len(result) == 1
     assert "batch-abc" in result[0].name
+
+
+# write_jsonl_gz_atomic
+def test_atomic_write_creates_file(tmp_path):
+    path = tmp_path / "batch.jsonl.gz"
+    write_jsonl_gz_atomic(_records(), path)
+    assert read_jsonl_gz(path) == _records()
+
+
+def test_atomic_write_overwrites_instead_of_appending(tmp_path):
+    path = tmp_path / "batch.jsonl.gz"
+    write_jsonl_gz_atomic(_records(3), path)
+    write_jsonl_gz_atomic(_records(3), path)
+    # Replay convergence: two writes of the same batch -> one copy.
+    assert len(read_jsonl_gz(path)) == 3
+
+
+def test_atomic_write_replaces_previous_content(tmp_path):
+    path = tmp_path / "batch.jsonl.gz"
+    write_jsonl_gz_atomic(_records(5), path)
+    write_jsonl_gz_atomic(_records(2), path)
+    assert len(read_jsonl_gz(path)) == 2
+
+
+def test_atomic_write_leaves_no_tmp_files(tmp_path):
+    path = tmp_path / "batch.jsonl.gz"
+    write_jsonl_gz_atomic(_records(), path)
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_atomic_write_failure_cleans_up_and_raises(tmp_path):
+    path = tmp_path / "batch.jsonl.gz"
+
+    class _Unserializable:
+        pass
+
+    with pytest.raises(TypeError):
+        write_jsonl_gz_atomic([{"bad": _Unserializable()}], path)
+
+    assert not path.exists()
+    assert list(tmp_path.glob("*.tmp")) == []

@@ -102,18 +102,19 @@ DeadLetterRecord.from_invalid_event()
         │  (wraps original_record, error_message, error_type, stage,
         │   batch_id, source_file, trip_id, retry_count=0)
         ▼
-KafkaDeadLetterPublisher.send()
+KafkaDeadLetterPublisher.send_batch()   (one call per pipeline batch)
         │
-        ├── _write_to_kafka()
-        │       │  (individual message, not batched)
-        │       │  (key = trip_id or batch_id)
+        ├── _write_to_kafka() per record
+        │       │  (individual message, key = trip_id or batch_id)
+        │       │  (ONE flush for the whole batch, not per record)
         │       ▼
         │   Kafka topic: nyc-taxi-trips-dlq
         │   (14-day retention for operator inspection)
         │
-        └── _write_to_disk()
-                │  (append to data/rejected/<batch_id>.jsonl.gz)
+        └── _write_batch_to_disk()
+                │  (atomic overwrite of data/rejected/<batch_id>.jsonl.gz)
                 │  (gzip JSON Lines, one record per line)
+                │  (temp file + rename: replay rewrites, never duplicates)
                 ▼
             data/rejected/<batch_id>.jsonl.gz
 ```
@@ -178,13 +179,13 @@ TripDomainService.process_batch()
 
 ## Correlation ID Propagation
 
-Every batch receives a UUID at entry. The ID propagates through every function call and log line via `contextvars.ContextVar`.
+Every batch receives a deterministic ID at entry -- `uuid5(source_file, batch_seq)` on the producer, a content hash of the rows on the consumer -- so a replayed batch keeps its identity and ledgers can skip it. The ID propagates through every function call and log line via `contextvars.ContextVar`.
 
 ```
 ParquetReader yields batch
         │
         ▼
-BatchCorrelationContext(correlation_id=uuid4())
+BatchCorrelationContext(batch_id=uuid5(source_file, seq))
         │
         ├── TripDomainService.process_batch(batch_id=correlation_id)
         │       └── every Trip.batch_id = correlation_id
