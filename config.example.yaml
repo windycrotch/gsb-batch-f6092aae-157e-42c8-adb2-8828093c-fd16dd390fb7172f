@@ -1,0 +1,30 @@
+interval: 600
+debounceTime: 10
+maxDebounceTime: 600
+
+webUI: false
+
+log:
+  level: info
+  format: simple
+
+zones:
+  - name: somedomain.com
+    provider: cloudflare
+    apiToken: ... # Can also be passed as environment variable: SOMEDOMAIN_COM_API_TOKEN
+
+dns:
+  a: true
+  aaaa: false
+  defaultTTL: 300
+  purgeUnknown: true
+
+domains:
+  - name: "*.somedomain.com"
+    a: 10.0.0.2
+
+  - name: "somedomain.com"
+    a: 10.0.0.2
+
+  - name: "alt.somedomain.com"
+    cname: "main.somedomain.com"
