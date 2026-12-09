@@ -54,8 +54,19 @@ func runServePlain(port int, explicit bool) error {
 			if e.RateBps > 0 {
 				rate = "  " + netutil.FormatBitRate(e.RateBps)
 			}
-			fmt.Printf("%s  %-16s %-10s %10s%s\n",
-				e.Time.Format("15:04:05"), e.ClientIP, e.Path, netutil.FormatBytes(e.Bytes), rate)
+			path := e.Path
+			if e.Lifecycle != "" {
+				path = e.Path + ":" + e.Lifecycle
+			}
+			sid := e.SessionID
+			if sid == "" {
+				sid = "-"
+			} else if len(sid) > 8 {
+				sid = sid[:8]
+			}
+			fmt.Printf("%s  %-9s %-16s %-18s %10s%s\n",
+				e.Time.Format("15:04:05"), sid, e.ClientIP, path,
+				netutil.FormatBytes(e.Bytes), rate)
 		}
 	}
 }

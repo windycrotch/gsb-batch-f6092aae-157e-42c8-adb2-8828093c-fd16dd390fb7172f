@@ -30,6 +30,7 @@ type serveView struct {
 	log        []lanserve.ReqEvent
 	totalBytes int64
 	tests      int
+	sessions   int
 	err        error
 	width      int
 }
@@ -74,8 +75,11 @@ func (v *serveView) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			v.log = v.log[len(v.log)-serveLogLines:]
 		}
 		v.totalBytes += e.Bytes
-		if e.Path == "/" {
+		switch {
+		case e.Path == "/":
 			v.tests++
+		case e.Path == "session":
+			v.sessions++
 		}
 		return v, v.wait()
 
@@ -102,6 +106,18 @@ func (v *serveView) stop() {
 	}
 }
 
+// shortSID renders the first 8 hex chars of a session id, or "-" for
+// session-less events (e.g. the index page).
+func shortSID(id string) string {
+	if id == "" {
+		return "-"
+	}
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
 func (v *serveView) View() string {
 	var b strings.Builder
 	b.WriteString(styleTitle.Render("LAN Speed Server") + "\n\n")
@@ -121,22 +137,26 @@ func (v *serveView) View() string {
 	}
 	b.WriteString("\n" + styleDim.Render("If other devices can't connect, allow netpulse through the firewall (Private networks).") + "\n\n")
 
-	b.WriteString(fmt.Sprintf("%s %d visits · %s served\n\n",
-		styleBold.Render("activity:"), v.tests, netutil.FormatBytes(v.totalBytes)))
+	b.WriteString(fmt.Sprintf("%s %d visits · %d sessions · %s served\n\n",
+		styleBold.Render("activity:"), v.tests, v.sessions, netutil.FormatBytes(v.totalBytes)))
 
 	if len(v.log) == 0 {
 		b.WriteString(styleDim.Render("waiting for clients…") + "\n")
 	} else {
-		header := fmt.Sprintf("%-9s %-16s %-10s %10s %11s", "TIME", "CLIENT", "PATH", "SIZE", "RATE")
+		header := fmt.Sprintf("%-9s %-9s %-16s %-10s %10s %11s", "TIME", "SESSION", "CLIENT", "PATH", "SIZE", "RATE")
 		b.WriteString(styleHeader.Render(header) + "\n")
 		for _, e := range v.log {
 			rate := "-"
 			if e.RateBps > 0 {
 				rate = netutil.FormatBitRate(e.RateBps)
 			}
-			b.WriteString(fmt.Sprintf("%-9s %-16s %-10s %10s %11s\n",
-				e.Time.Format("15:04:05"), clip(e.ClientIP, 16), clip(e.Path, 10),
-				netutil.FormatBytes(e.Bytes), rate))
+			path := e.Path
+			if e.Lifecycle != "" {
+				path = e.Path + ":" + e.Lifecycle
+			}
+			b.WriteString(fmt.Sprintf("%-9s %-9s %-16s %-10s %10s %11s\n",
+				e.Time.Format("15:04:05"), clip(shortSID(e.SessionID), 9), clip(e.ClientIP, 16),
+				clip(path, 10), netutil.FormatBytes(e.Bytes), rate))
 		}
 	}
 

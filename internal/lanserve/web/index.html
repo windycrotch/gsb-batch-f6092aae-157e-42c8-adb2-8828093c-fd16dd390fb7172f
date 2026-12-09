@@ -38,6 +38,19 @@
   #bar div { height: 100%; width: 0; background: var(--accent); transition: width .2s linear; }
   #status { color: var(--dim); font-size: 12px; margin-top: 10px; min-height: 16px; }
   #status.err { color: var(--err); }
+  #session {
+    width: 100%; max-width: 720px; margin-top: 18px; padding: 12px 14px;
+    background: var(--panel); border-radius: 10px; font-size: 12px;
+  }
+  #session.hidden { display: none; }
+  #session .row { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  #session .id { color: var(--dim); }
+  #session .state { font-weight: 700; }
+  #session .state.active { color: var(--down); }
+  #session .state.completed { color: var(--accent); }
+  #session .state.reaped, #session .state.interrupted { color: var(--err); }
+  #session .stats { color: var(--dim); margin-top: 6px; }
+  #session .stats b { color: var(--text); font-weight: 700; }
 </style>
 </head>
 <body>
@@ -75,15 +88,32 @@
   <div id="bar"><div></div></div>
   <div id="status"></div>
 
+  <div id="session" class="hidden">
+    <div class="row">
+      <span class="id">session <span id="sid"></span></span>
+      <span class="state active" id="sstate"></span>
+    </div>
+    <div class="stats" id="sstats"></div>
+  </div>
+
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
 const fmt = mbps => mbps >= 100 ? Math.round(mbps) : mbps.toFixed(1);
-const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 const PING_COUNT = 10;
 const DOWN_SECS = 8, UP_SECS = 8, STREAMS = 3;
 const DOWN_BYTES = 50 * 1024 * 1024, UP_BYTES = 16 * 1024 * 1024;
+// The server polls session totals for the live, server-side view; 200ms
+// matches the activity-bar cadence.
+const POLL_MS = 200;
+
+// State for the current test round's session.
+let session = null;
+let pollTimer = null;
+// Set when the server ends the session (reaped / interrupted) on its own;
+// the phase loops watch this and abort rather than keep issuing requests.
+let serverEnded = null;
 
 function setStatus(msg, isErr) {
   const el = $("status");
@@ -92,11 +122,108 @@ function setStatus(msg, isErr) {
 }
 function setBar(frac) { $("bar").firstElementChild.style.width = (frac * 100) + "%"; }
 
+// Turn an API error response (or a transport failure) into a thrown Error.
+async function requireOK(resp) {
+  if (resp.ok) return resp;
+  let msg = "HTTP " + resp.status;
+  try {
+    const body = await resp.json();
+    if (body && body.error && body.error.message) msg = body.error.message;
+  } catch (_) {}
+  throw new Error(msg);
+}
+
+// Create the server-side session that owns every request in this round.
+async function createSession() {
+  const resp = await fetch("/api/sessions", { method: "POST", cache: "no-store" });
+  await requireOK(resp);
+  return resp.json();
+}
+
+function withSid(url) {
+  const sep = url.includes("?") ? "&" : "?";
+  return url + sep + "sid=" + encodeURIComponent(session.id);
+}
+
+function showSession() {
+  $("session").classList.remove("hidden");
+  $("sid").textContent = session.id.slice(0, 8);
+  renderSession(session);
+}
+
+function renderSession(s) {
+  const el = $("sstate");
+  el.textContent = s.state + (s.reason ? " (" + s.reason + ")" : "");
+  el.className = "state " + s.state;
+  $("sstats").innerHTML =
+    "down <b>" + fmt(s.downBps / 1e6) + "</b> Mbps (" + s.download.requests +
+    " req, " + s.download.durationMs.toFixed(0) + " ms) · up <b>" +
+    fmt(s.upBps / 1e6) + "</b> Mbps (" + s.upload.requests + " req) · ping <b>" +
+    s.pingMeanMs.toFixed(1) + "</b> / jitter " + s.pingJitterMs.toFixed(1) + " ms";
+}
+
+function startPolling() {
+  stopPolling();
+  pollTimer = setInterval(async () => {
+    if (!session) return;
+    try {
+      const resp = await fetch(withSid("/api/sessions"), { cache: "no-store" });
+      if (!resp.ok) return;
+      const snap = await resp.json();
+      renderSession(snap);
+      // The server ended the session (reaped or interrupted) without us
+      // asking: freeze the view and signal the phase loops to stop.
+      if (snap.state !== "active" && serverEnded === null) {
+        session = snap;
+        serverEnded = new Error("session " + snap.state + (snap.reason ? ": " + snap.reason : ""));
+        stopPolling();
+      }
+    } catch (e) {
+      // Transient polling failures are ignored; the phase requests
+      // themselves surface real transport errors.
+    }
+  }, POLL_MS);
+}
+
+function stopPolling() {
+  if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+}
+
+// Throw if the server ended the round out from under us.
+function checkServerEnded() {
+  if (serverEnded) throw serverEnded;
+}
+
+// Best-effort server-side cleanup when the tab is closed or hidden, or a
+// round aborts; the server's idle reaper is the guaranteed backstop if this
+// never arrives. No request is sent once the session is already terminal.
+function endSession(useBeacon) {
+  if (!session) { serverEnded = null; return; }
+  stopPolling();
+  if (session.state === "active") {
+    const url = withSid("/api/sessions/close");
+    if (useBeacon && navigator.sendBeacon) {
+      try { navigator.sendBeacon(url); } catch (_) {}
+    } else {
+      try { fetch(url, { method: "POST", keepalive: true, cache: "no-store" }); } catch (_) {}
+    }
+  }
+  session = null;
+  serverEnded = null;
+}
+
+window.addEventListener("pagehide", () => endSession(true));
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") endSession(true);
+});
+
 async function pingTest() {
   const samples = [];
   for (let i = 0; i <= PING_COUNT; i++) {
+    checkServerEnded();
     const t0 = performance.now();
-    await fetch("/ping", { cache: "no-store" });
+    const resp = await fetch(withSid("/ping"), { cache: "no-store" });
+    await requireOK(resp);
     const rtt = performance.now() - t0;
     if (i > 0) samples.push(rtt); // first request pays connection setup
     setBar(i / PING_COUNT * 0.15);
@@ -135,13 +262,15 @@ async function downloadTest() {
   const meter = makeMeter($("down"), DOWN_SECS, 0.15, 0.55);
   const stopAt = performance.now() + DOWN_SECS * 1000;
   const worker = async () => {
-    while (performance.now() < stopAt) {
-      const resp = await fetch("/download?bytes=" + DOWN_BYTES, { cache: "no-store" });
+    while (performance.now() < stopAt && !serverEnded) {
+      const resp = await fetch(withSid("/download?bytes=" + DOWN_BYTES), { cache: "no-store" });
+      await requireOK(resp);
       const reader = resp.body.getReader();
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
         meter.add(value.length);
+        if (serverEnded) { await reader.cancel(); break; }
         if (performance.now() > stopAt) { await reader.cancel(); break; }
       }
     }
@@ -155,9 +284,12 @@ function uploadOnce(blob, onProgress, signal) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     let last = 0;
-    xhr.open("POST", "/upload");
+    xhr.open("POST", withSid("/upload"));
     xhr.upload.onprogress = e => { onProgress(e.loaded - last); last = e.loaded; };
-    xhr.onload = () => resolve();
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      else reject(new Error("upload failed: HTTP " + xhr.status));
+    };
     xhr.onerror = () => reject(new Error("upload failed"));
     signal.addEventListener("abort", () => { try { xhr.abort(); } catch {} resolve(); });
     xhr.send(blob);
@@ -175,7 +307,7 @@ async function uploadTest() {
   const ctl = new AbortController();
   const stopAt = performance.now() + UP_SECS * 1000;
   const worker = async () => {
-    while (performance.now() < stopAt && !ctl.signal.aborted) {
+    while (performance.now() < stopAt && !ctl.signal.aborted && !serverEnded) {
       await uploadOnce(body, n => meter.add(n), ctl.signal);
     }
   };
@@ -190,6 +322,12 @@ $("go").addEventListener("click", async () => {
   btn.disabled = true;
   $("down").innerHTML = "&ndash;"; $("up").innerHTML = "&ndash;"; $("ping").innerHTML = "&ndash;";
   try {
+    setStatus("opening session…");
+    serverEnded = null;
+    session = await createSession();
+    showSession();
+    startPolling();
+
     setStatus("measuring ping…");
     const p = await pingTest();
     $("ping").textContent = p.median.toFixed(1) + " / " + p.jitter.toFixed(1);
@@ -197,11 +335,28 @@ $("go").addEventListener("click", async () => {
     await downloadTest();
     setStatus("testing upload…");
     await uploadTest();
+
+    // Close the round and freeze the final, server-computed totals.
+    stopPolling();
+    const resp = await fetch(withSid("/api/sessions"), { method: "DELETE", cache: "no-store" });
+    await requireOK(resp);
+    session = await resp.json();
+    renderSession(session);
     setStatus("done");
     setBar(1);
   } catch (e) {
-    setStatus("test failed: " + e.message, true);
+    // A server-side ending already rendered the terminal snapshot; only
+    // label transport/other failures as such. Either way, make sure an
+    // active session is not left for the reaper to clean up.
+    const wasServerEnded = serverEnded !== null;
+    if (wasServerEnded) {
+      setStatus("session ended: " + e.message, true);
+    } else {
+      setStatus("test failed: " + e.message, true);
+    }
+    endSession(false);
   } finally {
+    stopPolling();
     btn.disabled = false;
   }
 });
