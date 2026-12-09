@@ -6,9 +6,28 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	"github.com/go-ini/ini"
 )
+
+// defaultCheckNames is the built-in check registry used when no config file
+// has been loaded (e.g. in-process tests constructing the GUI server directly).
+var defaultCheckNames = []string{
+	"network_interfaces",
+	"dns_local_resolvers",
+	"dns_open_resolvers",
+	"dns_root_servers",
+	"port_filtering",
+	"doh_providers",
+	"ssh_host_keys",
+	"path_mtu_http",
+}
+
+// guiMode is set once a GUI run applies its address-family selection. It lets
+// the GUI request's ipv4/ipv6 flags drive SkipIPv4/SkipIPv6 even when the
+// process was not started through the -gui flag (in-process HTTP tests).
+var guiMode atomic.Bool
 
 var defaultConfig = os.Getenv("HOME") + "/.config/netiscope.ini"
 var defaultCIDRConfig = os.Getenv("HOME") + "/.config/netiscope-cidr.ini"
@@ -30,6 +49,7 @@ var (
 	flagListen    string
 	flagVersion   bool
 	flagJSON      bool
+	flagNoBrowser bool
 	GuiIPv4       bool
 	GuiIPv6       bool
 
@@ -58,6 +78,7 @@ func SetupFlags() {
 	flag.StringVar(&flagListen, "listen", "localhost:8080", "What host:port to listen on for the GUI")
 	flag.BoolVar(&flagVersion, "version", false, "Show version")
 	flag.BoolVar(&flagJSON, "json", false, "Output results in JSON format")
+	flag.BoolVar(&flagNoBrowser, "no-browser", false, "Do not open the web browser when starting the GUI")
 
 	flag.Parse()
 }
@@ -108,8 +129,11 @@ func ReadCIDRConfig() {
 	loadProviderCIDRBlocks()
 }
 
-// GetChecks loads the list of all possible checks to be run from the ini file
+// GetAllChecks loads the list of all possible checks to be run from the ini file
 func GetAllChecks() []string {
+	if cfg == nil {
+		return append([]string(nil), defaultCheckNames...)
+	}
 	return cfg.Section(flagSection).KeyStrings()
 }
 
@@ -126,21 +150,39 @@ func GetConfigBoolParam(section string, key string, deflt bool) bool {
 	return cfg.Section(section).Key(key).MustBool(deflt)
 }
 
+// SetGuiAddressFamilies records the IPv4/IPv6 selection from a GUI start
+// request and marks the process as GUI-driven. It is invoked from the single
+// serialized run goroutine before the check goroutines are spawned.
+func SetGuiAddressFamilies(ipv4, ipv6 bool) {
+	GuiIPv4 = ipv4
+	GuiIPv6 = ipv6
+	guiMode.Store(true)
+}
+
+// mainConfigBool reads a boolean from [main], returning def when the config
+// has not been loaded yet.
+func mainConfigBool(key string, def bool) bool {
+	if cfg == nil {
+		return def
+	}
+	return cfg.Section("main").Key(key).MustBool(def)
+}
+
 // SkipIPv4 decides if IPv4 related checks should be skipped
 func SkipIPv4() bool {
-	if flagGui {
+	if flagGui || guiMode.Load() {
 		return !GuiIPv4
 	} else {
-		return !flagForceIPv4 && (flagSkipIPv4 || cfg.Section("main").Key("skip_ipv4").MustBool(false) || noUsableIPv4)
+		return !flagForceIPv4 && (flagSkipIPv4 || mainConfigBool("skip_ipv4", false) || noUsableIPv4)
 	}
 }
 
 // SkipIPv6 decides if IPv6 related checks should be skipped
 func SkipIPv6() bool {
-	if flagGui {
+	if flagGui || guiMode.Load() {
 		return !GuiIPv6
 	} else {
-		return !flagForceIPv6 && (flagSkipIPv6 || cfg.Section("main").Key("skip_ipv6").MustBool(false) || noUsableIPv6)
+		return !flagForceIPv6 && (flagSkipIPv6 || mainConfigBool("skip_ipv6", false) || noUsableIPv6)
 	}
 }
 
@@ -279,6 +321,11 @@ func UseJSONFormat() bool {
 
 func GetListenHostPort() string {
 	return flagListen
+}
+
+// NoBrowserRequested reports whether the operator asked not to launch a browser.
+func NoBrowserRequested() bool {
+	return flagNoBrowser
 }
 
 func LoadRootDNSServerData() [][]string {

@@ -30,7 +30,7 @@ func (check *DNSRootServersCheck) start() {
 	check.netiscopeCheckBase.start()
 
 	for _, server := range rootDNSServers {
-		if check.stopping {
+		if check.IsStopping() {
 			break
 		}
 		if !util.SkipIPv4() {

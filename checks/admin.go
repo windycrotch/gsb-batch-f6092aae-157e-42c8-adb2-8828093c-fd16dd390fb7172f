@@ -4,11 +4,11 @@ type NetiscopeAdminCheck struct {
 	netiscopeCheckBase
 }
 
-func (check NetiscopeAdminCheck) start() {
+func (check *NetiscopeAdminCheck) start() {
 	check.netiscopeCheckBase.start()
 }
 
-func (check NetiscopeAdminCheck) Log(
+func (check *NetiscopeAdminCheck) Log(
 	level LogLevelType,
 	mnemonic string,
 	details string,

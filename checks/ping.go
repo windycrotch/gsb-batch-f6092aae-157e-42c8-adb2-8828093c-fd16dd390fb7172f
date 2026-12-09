@@ -94,7 +94,7 @@ func PingServers(
 	resolvers []string,
 ) (outcollector MultipleResult) {
 	for _, resolver := range resolvers {
-		if check.stopping {
+		if check.IsStopping() {
 			return
 		}
 		pingResult := Ping(check, resolver, mnemo)

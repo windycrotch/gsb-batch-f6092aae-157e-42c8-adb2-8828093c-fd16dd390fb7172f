@@ -36,7 +36,7 @@ func (check *PathMTUHTTPCheck) start() {
 		check.log(LogLevelDetail, "PATH_MTU_TARGET", "Checking path MTU for target "+target)
 		for ipl, payload := range increases {
 			for ipd, padding := range increases {
-				if check.stopping {
+				if check.IsStopping() {
 					return
 				}
 				httpResponse, err := MakeAnchorHttpRequest(target, strings.Repeat("X", padding), payload, timeout)

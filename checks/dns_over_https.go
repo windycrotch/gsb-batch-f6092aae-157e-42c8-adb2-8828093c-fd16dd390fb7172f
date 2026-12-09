@@ -32,7 +32,7 @@ func (check *DNSOverHTTPSProvidersCheck) start() {
 	// the providers (base URLs) to check up are in the config file
 	providers := util.GetDoHProviders()
 	for _, provider := range providers {
-		if check.stopping {
+		if check.IsStopping() {
 			break
 		}
 

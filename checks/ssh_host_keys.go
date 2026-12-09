@@ -3,8 +3,8 @@ package checks
 import (
 	"encoding/base64"
 	"fmt"
-	"net"
 	"github.com/robert-kisteleki/netiscope/util"
+	"net"
 	"slices"
 	"strings"
 
@@ -48,7 +48,7 @@ func (check *SSHHostKeysCheck) start() {
 	check.netiscopeCheckBase.start()
 
 	for _, target := range check.targets {
-		if check.stopping {
+		if check.IsStopping() {
 			return
 		}
 
@@ -62,7 +62,12 @@ func (check *SSHHostKeysCheck) start() {
 			HostKeyCallback: check.hostKeyCheckCallback,
 			User:            "netiscope",
 		}
-		_, err := ssh.Dial("tcp", host, sshConfig)
+		sshClient, err := ssh.Dial("tcp", host, sshConfig)
+		if sshClient != nil {
+			// The host-key callback has already run during Dial; release the
+			// connection promptly instead of relying on GC finalizers.
+			_ = sshClient.Close()
+		}
 		switch {
 		case check.matckedKey == "":
 			check.log(LogLevelError, "SSH_KEY_CHECK_FAIL",

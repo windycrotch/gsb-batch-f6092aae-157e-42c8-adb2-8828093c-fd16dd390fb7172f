@@ -29,6 +29,9 @@ func main() {
 	if util.GuiRequested() {
 		runGui()
 	} else {
+		// The CLI consumer (PrintResults) reads the legacy AllResults channel;
+		// the GUI instead uses the fan-out Hub via the run manager.
+		checks.EnableLegacyResults()
 		go startChecks(util.GetChecks(), true)
 		checks.PrintResults()
 	}
