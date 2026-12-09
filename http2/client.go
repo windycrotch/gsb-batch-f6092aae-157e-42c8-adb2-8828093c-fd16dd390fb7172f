@@ -1,87 +1,110 @@
 package http2
 
 import (
-	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"io"
-	"io/ioutil"
-	"log"
 	"net/http"
-	"net/url"
-
-	"golang.org/x/net/http2"
 )
 
+// ErrEchoMismatch is returned when the echoed bytes differ from the upload.
+var ErrEchoMismatch = errors.New("echo payload mismatch")
+
+// ErrShortEcho is returned when the echo ends before the full upload length.
+var ErrShortEcho = errors.New("short echo")
+
+// Client is an HTTP/2 client for the streaming echo service. A single
+// Client multiplexes all requests over shared HTTP/2 connections and is
+// safe for concurrent use.
 type Client struct {
-	client *http.Client
+	hc *http.Client
+	tr *http.Transport
 }
 
-func (c *Client) Dial() {
-	// Adds TLS cert-key pair
-	certs, err := tls.LoadX509KeyPair("./http2/certs/key.crt", "./http2/certs/key.key")
-	if err != nil {
-		log.Fatal(err)
+// NewClient creates a Client. The server uses a self-signed certificate,
+// so verification is skipped (loopback test service only).
+func NewClient() *Client {
+	tr := &http.Transport{
+		TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+		ForceAttemptHTTP2: true,
 	}
-
-	t := &http2.Transport{
-		TLSClientConfig: &tls.Config{
-			Certificates:       []tls.Certificate{certs},
-			InsecureSkipVerify: true,
-		},
-	}
-	c.client = &http.Client{Transport: t}
+	return &Client{hc: &http.Client{Transport: tr}, tr: tr}
 }
 
-func (c *Client) Post(data []byte) {
-	req := &http.Request{
-		Method: "POST",
-		URL: &url.URL{
-			Scheme: "https",
-			Host:   "localhost:10000",
-			Path:   "/",
-		},
-		Header: http.Header{},
-		Body:   ioutil.NopCloser(bytes.NewReader(data)),
-	}
+// Post streams data to url and reads the echo back, verifying it
+// byte-for-byte against data. It returns the number of echo bytes
+// received. See PostReader for cancellation semantics.
+func (c *Client) Post(ctx context.Context, url string, data []byte) (received int64, err error) {
+	return c.PostReader(ctx, url, bytes.NewReader(data), data)
+}
 
-	// Sends the request
-	resp, err := c.client.Do(req)
+// PostReader streams body to url and reads the echo back. If expected is
+// non-nil, the echo is verified byte-for-byte against it and its length
+// must match exactly. The response body is always closed before returning.
+//
+// If ctx is cancelled (or the server goes away) mid-exchange, PostReader
+// returns promptly with a non-nil error wrapping the cause — it never
+// hangs silently. (The stdlib HTTP/2 response body read is not
+// context-aware once headers have arrived, so a watchdog closes the
+// response body when ctx is done to interrupt the blocked read.)
+func (c *Client) PostReader(ctx context.Context, url string, body io.Reader, expected []byte) (received int64, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)
 	if err != nil {
-		log.Println(err)
-		return
+		return 0, fmt.Errorf("build request: %w", err)
 	}
+	req.Header.Set("Content-Type", "application/octet-stream")
 
-	if resp.StatusCode == 500 {
-		return
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, fmt.Errorf("post cancelled: %w", ctx.Err())
+		}
+		return 0, fmt.Errorf("post: %w", err)
 	}
-
+	// Guarantee the response body (and its stream resources) is released
+	// on every path: success, mismatch, cancellation, server shutdown.
 	defer resp.Body.Close()
+	// Watchdog: interrupt a blocked body read when the context is done.
+	stop := context.AfterFunc(ctx, func() { resp.Body.Close() })
+	defer stop()
 
-	bufferedReader := bufio.NewReader(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("unexpected status: %s", resp.Status)
+	}
 
-	buffer := make([]byte, 4*1024)
-
-	var totalBytesReceived int
-
-	// Reads the response
+	buf := make([]byte, 32*1024)
 	for {
-		len, err := bufferedReader.Read(buffer)
-		if len > 0 {
-			totalBytesReceived += len
-			log.Println(len, "bytes received")
-			// Prints received data
-			// log.Println(string(buffer[:len]))
-		}
-
-		if err != nil {
-			if err == io.EOF {
-				// Last chunk received
-				// log.Println(err)
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if expected != nil {
+				end := received + int64(n)
+				if end > int64(len(expected)) || !bytes.Equal(buf[:n], expected[received:end]) {
+					return received, fmt.Errorf("%w at offset %d", ErrEchoMismatch, received)
+				}
 			}
-			break
+			received += int64(n)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if ctx.Err() != nil {
+				return received, fmt.Errorf("echo cancelled: %w", ctx.Err())
+			}
+			return received, fmt.Errorf("read echo: %w", rerr)
 		}
 	}
-	log.Println("Total Bytes Sent:", len(data))
-	log.Println("Total Bytes Received:", totalBytesReceived)
+
+	if expected != nil && received != int64(len(expected)) {
+		return received, fmt.Errorf("%w: got %d bytes, want %d", ErrShortEcho, received, len(expected))
+	}
+	return received, nil
+}
+
+// Close releases idle connections held by the client.
+func (c *Client) Close() {
+	c.tr.CloseIdleConnections()
 }
