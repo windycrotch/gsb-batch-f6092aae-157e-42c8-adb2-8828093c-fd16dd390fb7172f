@@ -104,9 +104,12 @@ type Daemon struct {
 	replaces    map[string]string
 	replOrder   []string
 	recoveries  map[*recovery]struct{}
-	recoveryWG  sync.WaitGroup
-	stopOnce    sync.Once
-	stop        chan struct{}
+	// recoveryJobs coalesces concurrent recoveries of one stale session so a
+	// tab is re-attached once and every waiter replays on the same replacement.
+	recoveryJobs map[string]*recoveryJob
+	recoveryWG   sync.WaitGroup
+	stopOnce     sync.Once
+	stop         chan struct{}
 
 	sessionState  chan struct{} // held across CDP calls
 	dedicatedLock chan struct{}
@@ -122,7 +125,8 @@ func unlock(l chan struct{}) { <-l }
 func New(cfg Config, logf func(string)) *Daemon {
 	return &Daemon{
 		cfg: cfg, logf: logf, replaces: map[string]string{}, recoveries: map[*recovery]struct{}{},
-		tabs: map[string]string{}, tabTargets: map[string]string{}, tabNames: map[string]string{}, claimed: map[string]bool{}, agentTabs: map[string]string{},
+		recoveryJobs: map[string]*recoveryJob{},
+		tabs:         map[string]string{}, tabTargets: map[string]string{}, tabNames: map[string]string{}, claimed: map[string]bool{}, agentTabs: map[string]string{},
 		stop: make(chan struct{}), sessionState: newLock(), dedicatedLock: newLock(),
 	}
 }
@@ -779,18 +783,7 @@ func (d *Daemon) Handle(ctx context.Context, req map[string]any, token string) a
 		return map[string]any{"target_id": nullable(tid)}
 	case "claim_tab":
 		tid, _ := req["target_id"].(string)
-		d.mu.Lock()
-		prune := len(d.claimed) >= 64
-		d.mu.Unlock()
-		if prune {
-			_ = d.pruneClosed(ctx) // best effort: a failed prune only delays forgetting closed tabs
-		}
-		owner := d.ownerOf(tid)
-		d.mu.Lock()
-		ok := tid != "" && !d.claimed[tid] && (owner == "" || owner == agent)
-		d.claimed[tid] = true
-		d.mu.Unlock()
-		return map[string]any{"ok": ok}
+		return d.claimTabRequest(ctx, agent, tid)
 	case "name_tab":
 		name, _ := req["name"].(string)
 		tid, _ := req["target_id"].(string)
@@ -971,57 +964,13 @@ func (d *Daemon) relay(ctx context.Context, req map[string]any, agent string) ma
 		return map[string]any{"result": res}
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, sessionNotFound) || sid == "" || explicit != "" {
-		// Explicit-session callers asked for that exact tab; never redirect them.
+	if !strings.Contains(msg, sessionNotFound) || sid == "" || strings.HasPrefix(method, "Target.") {
+		// Browser-level calls and calls with no session are not session-recoverable.
 		return map[string]any{"error": msg}
 	}
-	rctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	r := d.beginRecovery(cancel)
-	if r == nil {
-		return map[string]any{"error": "daemon is shutting down"}
-	}
-	defer d.finishRecovery(r)
-	lock(d.sessionState)
-	d.mu.Lock()
-	shutting := d.shutting
-	repl := d.replaces[sid]
-	current := d.session
-	d.mu.Unlock()
-	recoveredHere := false
-	if shutting {
-		unlock(d.sessionState)
-		return map[string]any{"error": "daemon is shutting down"}
-	}
-	if repl == "" && sid == current {
-		d.logf(fmt.Sprintf("stale session %s, re-attaching", sid))
-		page, aerr := d.attachFirstPage(rctx, sid, false)
-		if aerr != nil || page == nil {
-			unlock(d.sessionState)
-			if aerr != nil && rctx.Err() == nil {
-				return map[string]any{"error": aerr.Error()}
-			}
-			return map[string]any{"error": msg}
-		}
-		d.mu.Lock()
-		repl = d.replaces[sid]
-		d.mu.Unlock()
-		recoveredHere = repl != ""
-	}
-	unlock(d.sessionState)
-	if recoveredHere {
-		d.enableDefaultDomains(rctx, repl)
-	}
-	// Retry only on a session known to replace this exact stale one; the user
-	// may have switched tabs deliberately while this request waited.
-	if repl != "" {
-		res, rerr := d.send(rctx, method, params, repl)
-		if rerr != nil {
-			return map[string]any{"error": rerr.Error()}
-		}
-		return map[string]any{"result": res}
-	}
-	return map[string]any{"error": msg}
+	// Recover on the exact replacement session of this stale session's own tab;
+	// explicit (pinned) sessions recover too, never by redirecting to another tab.
+	return d.recoverAndReplay(ctx, method, params, sid, msg)
 }
 
 // sendWatchingDialog sends a page call, returning early with a report when a

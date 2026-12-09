@@ -456,6 +456,70 @@ func (d *Daemon) setOwner(tid, agent string) {
 	d.scr.owners[tid] = agent
 }
 
+// claimTabRequest is the meta=claim_tab entry. It converges the one-shot
+// blank-tab gate (d.claimed) with the canonical per-tab owner map
+// (d.scr.owners): a tab has exactly one claimant at any moment, and a rejected
+// claim is an explicit failure (ok=false with an error), never silent success.
+func (d *Daemon) claimTabRequest(ctx context.Context, agent, tid string) map[string]any {
+	if tid == "" {
+		return map[string]any{"ok": false, "error": "claim_tab needs a target_id"}
+	}
+	d.mu.Lock()
+	prune := len(d.claimed) >= 64
+	d.mu.Unlock()
+	if prune {
+		_ = d.pruneClosed(ctx) // best effort: a failed prune only delays forgetting closed tabs
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if o := d.scr.owners[tid]; o != "" && !alive(o) {
+		delete(d.scr.owners, tid)
+	}
+	owner := d.scr.owners[tid]
+	if agent == "" {
+		// Anonymous callers only pass the one-shot reuse gate; they never become
+		// the canonical owner (an owned tab stays refused by claimTab/relay).
+		if d.claimed[tid] {
+			return map[string]any{"ok": false, "error": ownedError(tid).Error()}
+		}
+		d.claimed[tid] = true
+		return map[string]any{"ok": true}
+	}
+	if owner == agent {
+		d.claimed[tid] = true // idempotent re-claim by the same owner
+		return map[string]any{"ok": true}
+	}
+	if owner != "" {
+		return map[string]any{"ok": false, "error": ownedError(tid).Error(), "owner": owner}
+	}
+	// The first agent claim atomically converges both ownership axes.
+	if err := d.acquireOwnerLocked(agent, tid); err != nil {
+		return map[string]any{"ok": false, "error": err.Error(), "owner": d.scr.owners[tid]}
+	}
+	return map[string]any{"ok": true}
+}
+
+// acquireOwnerLocked records agent as the canonical owner of tid unless a live
+// other agent already owns it. Caller holds d.mu.
+func (d *Daemon) acquireOwnerLocked(agent, tid string) error {
+	if d.scr.owners == nil {
+		d.scr.owners = map[string]string{}
+	}
+	if o := d.scr.owners[tid]; o != "" && o != agent {
+		if !alive(o) {
+			delete(d.scr.owners, tid)
+		} else {
+			return ownedError(tid)
+		}
+	}
+	d.scr.owners[tid] = agent
+	if d.claimed != nil {
+		d.claimed[tid] = true
+	}
+	return nil
+}
+
 func ownedError(tid string) error {
 	return fmt.Errorf("tab_owned: tab %s belongs to another worker; open your own with browser_new_tab", tid)
 }
@@ -501,14 +565,7 @@ func (d *Daemon) claimTab(ctx context.Context, agent, tid string) error {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.scr.owners == nil {
-		d.scr.owners = map[string]string{}
-	}
-	if o := d.scr.owners[tid]; o != "" && o != agent {
-		return ownedError(tid)
-	}
-	d.scr.owners[tid] = agent
-	return nil
+	return d.acquireOwnerLocked(agent, tid)
 }
 
 // targetOf is the tab a relayed request acts on; ok is false for a session
