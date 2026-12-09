@@ -29,12 +29,22 @@ func main() {
 
 	logger := promlog.New(promlogConfig)
 
-	if err := collector.Register(prometheus.DefaultRegisterer, logger); err != nil {
+	// Register the sonic collectors in their own registry so the gather cache
+	// below only skips work for them, while the exporter's own Go/process
+	// metrics (from the default registry) are gathered on every scrape.
+	registry := prometheus.NewRegistry()
+	collectors, err := collector.RegisterCollectors(registry, logger)
+	if err != nil {
 		level.Error(logger).Log("msg", "Error registering collectors", "err", err)
 		os.Exit(1)
 	}
 
-	http.Handle(*metricsPath, promhttp.Handler())
+	gatherer := prometheus.Gatherers{
+		prometheus.DefaultGatherer,
+		collector.NewCachedGatherer(registry, collectors),
+	}
+
+	http.Handle(*metricsPath, promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{}))
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		_, err := w.Write([]byte(`<html>
              <head><title>Sonic Exporter</title></head>

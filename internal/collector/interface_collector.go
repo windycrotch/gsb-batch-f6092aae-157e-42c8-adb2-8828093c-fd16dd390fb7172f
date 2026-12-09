@@ -5,13 +5,10 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/vinted/sonic-exporter/pkg/redis"
 )
 
 type packetSize string
@@ -36,10 +33,7 @@ type interfaceCollector struct {
 	interfaceReceiveErrs             *prometheus.Desc
 	scrapeDuration                   *prometheus.Desc
 	scrapeCollectorSuccess           *prometheus.Desc
-	cachedMetrics                    []prometheus.Metric
-	lastScrapeTime                   time.Time
-	logger                           log.Logger
-	mu                               sync.Mutex
+	scraper                          *scraper
 }
 
 func NewInterfaceCollector(logger log.Logger) *interfaceCollector {
@@ -48,7 +42,7 @@ func NewInterfaceCollector(logger log.Logger) *interfaceCollector {
 		subsystem = "interface"
 	)
 
-	return &interfaceCollector{
+	collector := &interfaceCollector{
 		interfaceInfo: prometheus.NewDesc(prometheus.BuildFQName(namespace, subsystem, "info"),
 			"Non-numeric data about interface, value is always 1", []string{"device", "alias", "index", "description"}, nil),
 		interfaceMtu: prometheus.NewDesc(prometheus.BuildFQName(namespace, subsystem, "mtu_bytes"),
@@ -87,90 +81,21 @@ func NewInterfaceCollector(logger log.Logger) *interfaceCollector {
 			"Time it took for prometheus to scrape sonic interface metrics", nil, nil),
 		scrapeCollectorSuccess: prometheus.NewDesc(prometheus.BuildFQName(namespace, subsystem, "collector_success"),
 			"Whether interface collector succeeded", nil, nil),
-		logger: logger,
 	}
+
+	collector.scraper = newScraper(subsystem, logger, collector.scrapeDuration, collector.scrapeCollectorSuccess, collector.scrapeMetrics)
+
+	return collector
+}
+
+// cacheState lets the gather cache reuse work while this collector's cache is
+// still valid.
+func (collector *interfaceCollector) cacheState() (uint64, time.Time) {
+	return collector.scraper.cacheState()
 }
 
 func (collector *interfaceCollector) Collect(ch chan<- prometheus.Metric) {
-	const cacheDuration = 15 * time.Second
-
-	scrapeSuccess := 1.0
-
-	var ctx = context.Background()
-
-	collector.mu.Lock()
-	defer collector.mu.Unlock()
-
-	if time.Since(collector.lastScrapeTime) < cacheDuration {
-		// Return cached metrics without making redis calls
-		level.Info(collector.logger).Log("msg", "Returning interface metrics from cache")
-
-		for _, metric := range collector.cachedMetrics {
-			ch <- metric
-		}
-		return
-	}
-
-	err := collector.scrapeMetrics(ctx)
-	if err != nil {
-		scrapeSuccess = 0
-		level.Error(collector.logger).Log("err", err)
-	}
-	collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
-		collector.scrapeCollectorSuccess, prometheus.GaugeValue, scrapeSuccess,
-	))
-
-	for _, cachedMetric := range collector.cachedMetrics {
-		ch <- cachedMetric
-	}
-}
-
-func (collector *interfaceCollector) scrapeMetrics(ctx context.Context) error {
-	level.Info(collector.logger).Log("msg", "Starting interface metric scrape")
-	scrapeTime := time.Now()
-
-	redisClient, err := redis.NewClient()
-	if err != nil {
-		return fmt.Errorf("redis client initialization failed: %w", err)
-	}
-
-	defer redisClient.Close()
-
-	// Reset metrics
-	collector.cachedMetrics = []prometheus.Metric{}
-
-	ports, err := redisClient.HgetAllFromDb(ctx, "COUNTERS_DB", "COUNTERS_PORT_NAME_MAP")
-	if err != nil {
-		return fmt.Errorf("redis read failed: %w", err)
-	}
-
-	for port := range ports {
-		counterKey := fmt.Sprintf("COUNTERS:%s", ports[port])
-
-		err := collector.collectInterfaceCounters(ctx, redisClient, port, counterKey)
-		if err != nil {
-			return fmt.Errorf("interface counters collection failed: %w", err)
-		}
-
-		err = collector.collectInterfaceInfo(ctx, redisClient, port)
-		if err != nil {
-			return fmt.Errorf("interface info collection failed: %w", err)
-		}
-
-	}
-
-	err = collector.collectInterfaceOpticalInfo(ctx, redisClient)
-	if err != nil {
-		return fmt.Errorf("interface optical info collection failed: %w", err)
-	}
-
-	level.Info(collector.logger).Log("msg", "Ending interface metric scrape")
-
-	collector.lastScrapeTime = time.Now()
-	collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
-		collector.scrapeDuration, prometheus.GaugeValue, time.Since(scrapeTime).Seconds(),
-	))
-	return nil
+	collector.scraper.Collect(ch)
 }
 
 func (collector *interfaceCollector) Describe(ch chan<- *prometheus.Desc) {
@@ -195,65 +120,125 @@ func (collector *interfaceCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- collector.scrapeCollectorSuccess
 }
 
-func (collector *interfaceCollector) collectInterfaceCounters(ctx context.Context, redisClient redis.Client, interfaceName, counterKey string) error {
-	var counters map[string]string
-
-	// Retrieve packet counters from redis database
-	counters, err := redisClient.HgetAllFromDb(ctx, "COUNTERS_DB", counterKey)
+// scrapeMetrics reads every interface related key with a small fixed number of
+// pipelined round trips and returns the complete metric set. On any Redis error
+// it returns a nil set so the caller never publishes a partial scrape.
+func (collector *interfaceCollector) scrapeMetrics(ctx context.Context, redisClient redisReader) ([]prometheus.Metric, error) {
+	ports, err := redisClient.HgetAllFromDb(ctx, "COUNTERS_DB", "COUNTERS_PORT_NAME_MAP")
 	if err != nil {
-		return fmt.Errorf("redis read failed: %w", err)
+		return nil, fmt.Errorf("redis read failed: %w", err)
 	}
 
-	err = collector.collectInterfaceByteCounters(interfaceName, counters)
-	if err != nil {
-		return fmt.Errorf("byte counters collection failed: %w", err)
+	if len(ports) == 0 {
+		return nil, nil
 	}
 
-	err = collector.collectInterfaceErrCounters(interfaceName, counters)
-	if err != nil {
-		return fmt.Errorf("err counters collection failed: %w", err)
+	portNames := make([]string, 0, len(ports))
+	counterKeys := make([]string, 0, len(ports))
+	configKeys := make([]string, 0, len(ports))
+	operationKeys := make([]string, 0, len(ports))
+
+	for port := range ports {
+		portNames = append(portNames, port)
+		counterKeys = append(counterKeys, fmt.Sprintf("COUNTERS:%s", ports[port]))
+		operationKeys = append(operationKeys, fmt.Sprintf("PORT_TABLE:%s", port))
+		configKeys = append(configKeys, interfaceConfigKey(port))
 	}
 
-	err = collector.collectInterfacePacketCounters(interfaceName, counters)
+	counters, err := redisClient.HgetAllManyFromDb(ctx, "COUNTERS_DB", counterKeys)
 	if err != nil {
-		return fmt.Errorf("packet counters collection failed: %w", err)
+		return nil, fmt.Errorf("interface counters collection failed: %w", err)
 	}
 
-	err = collector.collectInterfacePacketSizeCounters(interfaceName, counters)
+	config, err := redisClient.HgetAllManyFromDb(ctx, "CONFIG_DB", configKeys)
 	if err != nil {
-		return fmt.Errorf("packet size counters collection failed: %w", err)
+		return nil, fmt.Errorf("interface config collection failed: %w", err)
 	}
 
-	return nil
+	operation, err := redisClient.HgetAllManyFromDb(ctx, "APPL_DB", operationKeys)
+	if err != nil {
+		return nil, fmt.Errorf("interface operation collection failed: %w", err)
+	}
 
+	transceivers, err := collector.readTransceiverData(ctx, redisClient)
+	if err != nil {
+		return nil, err
+	}
+
+	metrics := make([]prometheus.Metric, 0, len(portNames)*60)
+
+	for _, port := range portNames {
+		counterKey := fmt.Sprintf("COUNTERS:%s", ports[port])
+
+		if err := collector.collectInterfaceCounters(&metrics, port, counters[counterKey]); err != nil {
+			return nil, fmt.Errorf("interface counters collection failed: %w", err)
+		}
+
+		if err := collector.collectInterfaceInfo(&metrics, port, config[interfaceConfigKey(port)], operation[fmt.Sprintf("PORT_TABLE:%s", port)]); err != nil {
+			return nil, fmt.Errorf("interface info collection failed: %w", err)
+		}
+	}
+
+	if err := collector.collectInterfaceOpticalInfo(&metrics, transceivers); err != nil {
+		return nil, fmt.Errorf("interface optical info collection failed: %w", err)
+	}
+
+	return metrics, nil
 }
 
-func (collector *interfaceCollector) collectInterfaceInfo(ctx context.Context, redisClient redis.Client, interfaceName string) error {
-	err := collector.collectInterfaceConfigInfo(ctx, redisClient, interfaceName)
-	if err != nil {
-		return err
-	}
-
-	err = collector.collectInterfaceOperationInfo(ctx, redisClient, interfaceName)
-	if err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func (collector *interfaceCollector) collectInterfaceConfigInfo(ctx context.Context, redisClient redis.Client, interfaceName string) error {
-	var interfaceKey string = fmt.Sprintf("PORTCHANNEL|%s", interfaceName)
-
+func interfaceConfigKey(interfaceName string) string {
 	if strings.HasPrefix(interfaceName, "Ethernet") {
-		interfaceKey = fmt.Sprintf("PORT|%s", interfaceName)
+		return fmt.Sprintf("PORT|%s", interfaceName)
 	}
 
-	info, err := redisClient.HgetAllFromDb(ctx, "CONFIG_DB", interfaceKey)
+	return fmt.Sprintf("PORTCHANNEL|%s", interfaceName)
+}
+
+// readTransceiverData fetches all transceiver sensor hashes with a single SCAN
+// plus pipelined HGETALLs.
+func (collector *interfaceCollector) readTransceiverData(ctx context.Context, redisClient redisReader) (map[string]map[string]string, error) {
+	keys, err := redisClient.ScanKeysFromDb(ctx, "STATE_DB", "TRANSCEIVER_DOM_SENSOR|*")
 	if err != nil {
-		return fmt.Errorf("redis read failed: %w", err)
+		return nil, fmt.Errorf("transceiver key scan failed: %w", err)
 	}
 
+	if len(keys) == 0 {
+		return nil, nil
+	}
+
+	data, err := redisClient.HgetAllManyFromDb(ctx, "STATE_DB", keys)
+	if err != nil {
+		return nil, fmt.Errorf("transceiver data collection failed: %w", err)
+	}
+
+	return data, nil
+}
+
+func (collector *interfaceCollector) collectInterfaceCounters(metrics *[]prometheus.Metric, interfaceName string, counters map[string]string) error {
+	if err := collector.collectInterfaceByteCounters(metrics, interfaceName, counters); err != nil {
+		return err
+	}
+
+	if err := collector.collectInterfaceErrCounters(metrics, interfaceName, counters); err != nil {
+		return err
+	}
+
+	if err := collector.collectInterfacePacketCounters(metrics, interfaceName, counters); err != nil {
+		return err
+	}
+
+	return collector.collectInterfacePacketSizeCounters(metrics, interfaceName, counters)
+}
+
+func (collector *interfaceCollector) collectInterfaceInfo(metrics *[]prometheus.Metric, interfaceName string, config, operation map[string]string) error {
+	if err := collector.collectInterfaceConfigInfo(metrics, interfaceName, config); err != nil {
+		return err
+	}
+
+	return collector.collectInterfaceOperationInfo(metrics, interfaceName, operation)
+}
+
+func (collector *interfaceCollector) collectInterfaceConfigInfo(metrics *[]prometheus.Metric, interfaceName string, info map[string]string) error {
 	description, ok := info["description"]
 	if !ok {
 		description = ""
@@ -269,32 +254,22 @@ func (collector *interfaceCollector) collectInterfaceConfigInfo(ctx context.Cont
 		return fmt.Errorf("value parse failed: %w", err)
 	}
 
-	collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+	*metrics = append(*metrics, prometheus.MustNewConstMetric(
 		collector.interfaceInfo, prometheus.GaugeValue, 1, interfaceName, info["alias"], info["index"], description,
-	))
-
-	collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+	), prometheus.MustNewConstMetric(
 		collector.interfaceMtu, prometheus.GaugeValue, mtu, interfaceName,
-	))
-
-	collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+	), prometheus.MustNewConstMetric(
 		collector.interfaceSpeed, prometheus.GaugeValue, speed*1000*1000/8, interfaceName,
 	))
 
 	return nil
 }
 
-func (collector *interfaceCollector) collectInterfaceOperationInfo(ctx context.Context, redisClient redis.Client, interfaceName string) error {
+func (collector *interfaceCollector) collectInterfaceOperationInfo(metrics *[]prometheus.Metric, interfaceName string, info map[string]string) error {
 	var (
-		portKey           string  = fmt.Sprintf("PORT_TABLE:%s", interfaceName)
 		adminStatus       float64 = 0
 		operationalStatus float64 = 0
 	)
-
-	info, err := redisClient.HgetAllFromDb(ctx, "APPL_DB", portKey)
-	if err != nil {
-		return fmt.Errorf("redis read failed: %w", err)
-	}
 
 	if info["admin_status"] == "up" {
 		adminStatus = 1
@@ -304,36 +279,27 @@ func (collector *interfaceCollector) collectInterfaceOperationInfo(ctx context.C
 		operationalStatus = 1
 	}
 
-	collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+	*metrics = append(*metrics, prometheus.MustNewConstMetric(
 		collector.interfaceAdminStatus, prometheus.GaugeValue, adminStatus, interfaceName,
-	))
-
-	collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+	), prometheus.MustNewConstMetric(
 		collector.interfaceOperationslStatus, prometheus.GaugeValue, operationalStatus, interfaceName,
 	))
 
 	return nil
 }
 
-func (collector *interfaceCollector) collectInterfaceOpticalInfo(ctx context.Context, redisClient redis.Client) error {
-	const transceiverKeyPattern string = "TRANSCEIVER_DOM_SENSOR|*"
+func (collector *interfaceCollector) collectInterfaceOpticalInfo(metrics *[]prometheus.Metric, transceivers map[string]map[string]string) error {
 	var (
 		rxPowerRegex = regexp.MustCompile(`^rx(\d*)power$`)
 		txPowerRegex = regexp.MustCompile(`^tx(\d*)power$`)
 	)
 
-	transceiverKeys, err := redisClient.KeysFromDb(ctx, "STATE_DB", transceiverKeyPattern)
-	if err != nil {
-		return err
-	}
-
-	for _, transceiverKey := range transceiverKeys {
-		interfaceName := strings.Split(transceiverKey, "|")[1]
-
-		data, err := redisClient.HgetAllFromDb(ctx, "STATE_DB", transceiverKey)
-		if err != nil {
-			return err
+	for transceiverKey, data := range transceivers {
+		parts := strings.SplitN(transceiverKey, "|", 2)
+		if len(parts) != 2 {
+			continue
 		}
+		interfaceName := parts[1]
 
 		for metric, value := range data {
 			parsedValue, err := parseFloat(value)
@@ -343,30 +309,31 @@ func (collector *interfaceCollector) collectInterfaceOpticalInfo(ctx context.Con
 
 			switch name := metric; {
 			case name == "temperature":
-				collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+				*metrics = append(*metrics, prometheus.MustNewConstMetric(
 					collector.interfaceTransceiverTemperature, prometheus.GaugeValue, parsedValue, interfaceName,
 				))
 			case name == "voltage":
-				collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+				*metrics = append(*metrics, prometheus.MustNewConstMetric(
 					collector.interfaceTransceiverVoltage, prometheus.GaugeValue, parsedValue, interfaceName,
 				))
 			case rxPowerRegex.MatchString(name):
 				opticUnit := rxPowerRegex.FindStringSubmatch(name)[1]
-				collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+				*metrics = append(*metrics, prometheus.MustNewConstMetric(
 					collector.interfaceOpticReceivePower, prometheus.GaugeValue, parsedValue, interfaceName, opticUnit,
 				))
 			case txPowerRegex.MatchString(name):
 				opticUnit := txPowerRegex.FindStringSubmatch(name)[1]
-				collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+				*metrics = append(*metrics, prometheus.MustNewConstMetric(
 					collector.interfaceOpticTransmitPower, prometheus.GaugeValue, parsedValue, interfaceName, opticUnit,
 				))
 			}
 		}
 	}
+
 	return nil
 }
 
-func (collector *interfaceCollector) collectInterfaceByteCounters(interfaceName string, counters map[string]string) error {
+func (collector *interfaceCollector) collectInterfaceByteCounters(metrics *[]prometheus.Metric, interfaceName string, counters map[string]string) error {
 	const interfaceByteCountKey = "SAI_PORT_STAT_IF_%s_OCTETS"
 
 	for _, direction := range []string{"in", "out"} {
@@ -377,24 +344,20 @@ func (collector *interfaceCollector) collectInterfaceByteCounters(interfaceName 
 
 		switch direction {
 		case "in":
-			collector.cachedMetrics = append(collector.cachedMetrics,
-				prometheus.MustNewConstMetric(
-					collector.interfaceReceivedBytes, prometheus.CounterValue, bytes, interfaceName,
-				),
-			)
+			*metrics = append(*metrics, prometheus.MustNewConstMetric(
+				collector.interfaceReceivedBytes, prometheus.CounterValue, bytes, interfaceName,
+			))
 		case "out":
-			collector.cachedMetrics = append(collector.cachedMetrics,
-				prometheus.MustNewConstMetric(
-					collector.interfaceTransmitBytes, prometheus.CounterValue, bytes, interfaceName,
-				),
-			)
+			*metrics = append(*metrics, prometheus.MustNewConstMetric(
+				collector.interfaceTransmitBytes, prometheus.CounterValue, bytes, interfaceName,
+			))
 		}
 	}
 
 	return nil
 }
 
-func (collector *interfaceCollector) collectInterfaceErrCounters(interfaceName string, counters map[string]string) error {
+func (collector *interfaceCollector) collectInterfaceErrCounters(metrics *[]prometheus.Metric, interfaceName string, counters map[string]string) error {
 	var interfaceErrorTypeMap = map[string]map[string]string{
 		"in": {
 			"error":   "SAI_PORT_STAT_IF_IN_ERRORS",
@@ -418,17 +381,13 @@ func (collector *interfaceCollector) collectInterfaceErrCounters(interfaceName s
 
 			switch direction {
 			case "in":
-				collector.cachedMetrics = append(collector.cachedMetrics,
-					prometheus.MustNewConstMetric(
-						collector.interfaceReceiveErrs, prometheus.CounterValue, packets, interfaceName, errType,
-					),
-				)
+				*metrics = append(*metrics, prometheus.MustNewConstMetric(
+					collector.interfaceReceiveErrs, prometheus.CounterValue, packets, interfaceName, errType,
+				))
 			case "out":
-				collector.cachedMetrics = append(collector.cachedMetrics,
-					prometheus.MustNewConstMetric(
-						collector.interfaceTransmitErrs, prometheus.CounterValue, packets, interfaceName, errType,
-					),
-				)
+				*metrics = append(*metrics, prometheus.MustNewConstMetric(
+					collector.interfaceTransmitErrs, prometheus.CounterValue, packets, interfaceName, errType,
+				))
 			}
 		}
 	}
@@ -436,7 +395,7 @@ func (collector *interfaceCollector) collectInterfaceErrCounters(interfaceName s
 	return nil
 }
 
-func (collector *interfaceCollector) collectInterfacePacketCounters(interfaceName string, counters map[string]string) error {
+func (collector *interfaceCollector) collectInterfacePacketCounters(metrics *[]prometheus.Metric, interfaceName string, counters map[string]string) error {
 	const interfacePacketCountKey = "SAI_PORT_STAT_IF_%s_%s_PKTS"
 
 	for _, direction := range []string{"in", "out"} {
@@ -448,17 +407,13 @@ func (collector *interfaceCollector) collectInterfacePacketCounters(interfaceNam
 
 			switch direction {
 			case "in":
-				collector.cachedMetrics = append(collector.cachedMetrics,
-					prometheus.MustNewConstMetric(
-						collector.interfaceReceivePackets, prometheus.CounterValue, packets, interfaceName, method,
-					),
-				)
+				*metrics = append(*metrics, prometheus.MustNewConstMetric(
+					collector.interfaceReceivePackets, prometheus.CounterValue, packets, interfaceName, method,
+				))
 			case "out":
-				collector.cachedMetrics = append(collector.cachedMetrics,
-					prometheus.MustNewConstMetric(
-						collector.interfaceTransmitPackets, prometheus.CounterValue, packets, interfaceName, method,
-					),
-				)
+				*metrics = append(*metrics, prometheus.MustNewConstMetric(
+					collector.interfaceTransmitPackets, prometheus.CounterValue, packets, interfaceName, method,
+				))
 			}
 		}
 	}
@@ -495,7 +450,7 @@ func (p packetSize) format(direction string) string {
 	return ""
 }
 
-func (collector *interfaceCollector) collectInterfacePacketSizeCounters(interfaceName string, counters map[string]string) error {
+func (collector *interfaceCollector) collectInterfacePacketSizeCounters(metrics *[]prometheus.Metric, interfaceName string, counters map[string]string) error {
 	var sizes = []packetSize{"64", "127", "255", "511", "1023", "1518", "2047", "4095", "9216", "16383"}
 
 	for _, direction := range []string{"in", "out"} {
@@ -507,11 +462,11 @@ func (collector *interfaceCollector) collectInterfacePacketSizeCounters(interfac
 
 			switch direction {
 			case "in":
-				collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+				*metrics = append(*metrics, prometheus.MustNewConstMetric(
 					collector.interfaceReceiveEthernetPackets, prometheus.CounterValue, bytes, interfaceName, string(size),
 				))
 			case "out":
-				collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+				*metrics = append(*metrics, prometheus.MustNewConstMetric(
 					collector.interfaceTransmitEthernetPackets, prometheus.CounterValue, bytes, interfaceName, string(size),
 				))
 			}

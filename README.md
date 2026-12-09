@@ -41,6 +41,22 @@ Run `./sonic-exporter --help` for the full list of flags.
 - `REDIS_ADDRESS` - redis connection string, if using unix socket set `REDIS_NETWORK` to `unix`. Default: `localhost:6379`.
 - `REDIS_PASSWORD` - password used when connecting to redis.
 - `REDIS_NETWORK` - redis network type, either tcp or unix. Default: `tcp`.
+- `SONIC_EXPORTER_CACHE_TTL` - how long each collector reuses its last successful Redis read. Default: `15s`.
+- `SONIC_EXPORTER_SCRAPE_TIMEOUT` - upper bound for a collector's Redis reads, so an unreachable Redis fails fast instead of stalling a scrape. Default: `1.5s`.
+
+## Reliability behaviour
+
+- Each of the four collectors reads Redis independently. A failure in one
+  collector only sets its own `sonic_<collector>_collector_success` to `0`; the
+  other collectors keep exposing their metrics.
+- A failed collector never serves data cached before the failure. The next
+  scrape goes back to Redis immediately, so a short Redis outage is recovered
+  from as soon as Redis is reachable again - without waiting for the cache TTL.
+- Within the cache TTL repeated scrapes do not touch Redis. Concurrent scrapes
+  of the same collector share a single real read.
+- Redis keys are read with pipelined `HGETALL` batches and `SCAN` instead of
+  `KEYS`, which keeps a scrape at the 200-port / 10-queue-per-port scale well
+  under one second.
 
 # Development
 

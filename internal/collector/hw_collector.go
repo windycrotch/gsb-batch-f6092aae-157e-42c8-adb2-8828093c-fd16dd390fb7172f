@@ -5,13 +5,10 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/vinted/sonic-exporter/pkg/redis"
 )
 
 type hwCollector struct {
@@ -29,11 +26,10 @@ type hwCollector struct {
 	hwChassisInfo             *prometheus.Desc
 	scrapeDuration            *prometheus.Desc
 	scrapeCollectorSuccess    *prometheus.Desc
-	cachedMetrics             []prometheus.Metric
-	lastScrapeTime            time.Time
-	logger                    log.Logger
-	mu                        sync.Mutex
+	scraper                   *scraper
 }
+
+var fanKeyRegex = regexp.MustCompile(`(?i)FAN_INFO\|(PSU\d+|Fantray\d+)(\s|\-)(.+)`)
 
 func NewHwCollector(logger log.Logger) *hwCollector {
 	const (
@@ -41,7 +37,7 @@ func NewHwCollector(logger log.Logger) *hwCollector {
 		subsystem = "hw"
 	)
 
-	return &hwCollector{
+	collector := &hwCollector{
 		hwPsuInfo: prometheus.NewDesc(prometheus.BuildFQName(namespace, subsystem, "psu_info"),
 			"Non-numeric data about PSU, value is always 1", []string{"slot", "serial", "model_name", "model"}, nil),
 		hwPsuInputVoltageVolts: prometheus.NewDesc(prometheus.BuildFQName(namespace, subsystem, "psu_input_voltage_volts"),
@@ -70,8 +66,11 @@ func NewHwCollector(logger log.Logger) *hwCollector {
 			"Time it took for prometheus to scrape sonic hw metrics", nil, nil),
 		scrapeCollectorSuccess: prometheus.NewDesc(prometheus.BuildFQName(namespace, subsystem, "collector_success"),
 			"Whether hw collector succeeded", nil, nil),
-		logger: logger,
 	}
+
+	collector.scraper = newScraper(subsystem, logger, collector.scrapeDuration, collector.scrapeCollectorSuccess, collector.scrapeMetrics)
+
+	return collector
 }
 
 func (collector *hwCollector) Describe(ch chan<- *prometheus.Desc) {
@@ -91,151 +90,127 @@ func (collector *hwCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- collector.scrapeCollectorSuccess
 }
 
+// cacheState lets the gather cache reuse work while this collector's cache is
+// still valid.
+func (collector *hwCollector) cacheState() (uint64, time.Time) {
+	return collector.scraper.cacheState()
+}
+
 func (collector *hwCollector) Collect(ch chan<- prometheus.Metric) {
-	const cacheDuration = 15 * time.Second
-
-	scrapeSuccess := 1.0
-
-	var ctx = context.Background()
-
-	collector.mu.Lock()
-	defer collector.mu.Unlock()
-
-	if time.Since(collector.lastScrapeTime) < cacheDuration {
-		// Return cached metrics without making redis calls
-		level.Info(collector.logger).Log("msg", "Returning hw metrics from cache")
-
-		for _, metric := range collector.cachedMetrics {
-			ch <- metric
-		}
-		return
-	}
-
-	err := collector.scrapeMetrics(ctx)
-	if err != nil {
-		scrapeSuccess = 0
-		level.Error(collector.logger).Log("err", err)
-	}
-	collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
-		collector.scrapeCollectorSuccess, prometheus.GaugeValue, scrapeSuccess,
-	))
-
-	for _, cachedMetric := range collector.cachedMetrics {
-		ch <- cachedMetric
-	}
+	collector.scraper.Collect(ch)
 }
 
-func (collector *hwCollector) scrapeMetrics(ctx context.Context) error {
-	level.Info(collector.logger).Log("msg", "Starting hw metric scrape")
-	scrapeTime := time.Now()
-
-	redisClient, err := redis.NewClient()
+func (collector *hwCollector) scrapeMetrics(ctx context.Context, redisClient redisReader) ([]prometheus.Metric, error) {
+	psuKeys, err := redisClient.ScanKeysFromDb(ctx, "STATE_DB", "PSU_INFO|PSU*")
 	if err != nil {
-		return fmt.Errorf("redis client initialization failed: %w", err)
+		return nil, fmt.Errorf("psu key scan failed: %w", err)
 	}
 
-	defer redisClient.Close()
-
-	// Reset metrics
-	collector.cachedMetrics = []prometheus.Metric{}
-
-	err = collector.collectPsuInfo(ctx, redisClient)
+	fanKeys, err := redisClient.ScanKeysFromDb(ctx, "STATE_DB", "FAN_INFO|*")
 	if err != nil {
-		return fmt.Errorf("hw psu info collection failed: %w", err)
+		return nil, fmt.Errorf("fan key scan failed: %w", err)
 	}
 
-	err = collector.collectFanInfo(ctx, redisClient)
+	chassisKeys, err := redisClient.ScanKeysFromDb(ctx, "STATE_DB", "CHASSIS_INFO|*")
 	if err != nil {
-		return fmt.Errorf("hw psu info collection failed: %w", err)
+		return nil, fmt.Errorf("chassis key scan failed: %w", err)
 	}
 
-	err = collector.collectChassisInfo(ctx, redisClient)
+	psuData, err := redisClient.HgetAllManyFromDb(ctx, "STATE_DB", psuKeys)
 	if err != nil {
-		return fmt.Errorf("hw chassis info collection failed: %w", err)
+		return nil, fmt.Errorf("psu data collection failed: %w", err)
 	}
 
-	level.Info(collector.logger).Log("msg", "Ending hw metric scrape")
+	fanData, err := redisClient.HgetAllManyFromDb(ctx, "STATE_DB", fanKeys)
+	if err != nil {
+		return nil, fmt.Errorf("fan data collection failed: %w", err)
+	}
 
-	collector.lastScrapeTime = time.Now()
-	collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
-		collector.scrapeDuration, prometheus.GaugeValue, time.Since(scrapeTime).Seconds(),
-	))
-	return nil
+	chassisData, err := redisClient.HgetAllManyFromDb(ctx, "STATE_DB", chassisKeys)
+	if err != nil {
+		return nil, fmt.Errorf("chassis data collection failed: %w", err)
+	}
+
+	metrics := make([]prometheus.Metric, 0, len(psuKeys)*7+len(fanKeys)*3+len(chassisKeys))
+
+	if err := collector.collectPsuInfo(&metrics, psuKeys, psuData); err != nil {
+		return nil, fmt.Errorf("hw psu info collection failed: %w", err)
+	}
+
+	if err := collector.collectFanInfo(&metrics, fanKeys, fanData); err != nil {
+		return nil, fmt.Errorf("hw fan info collection failed: %w", err)
+	}
+
+	if err := collector.collectChassisInfo(&metrics, chassisKeys, chassisData); err != nil {
+		return nil, fmt.Errorf("hw chassis info collection failed: %w", err)
+	}
+
+	return metrics, nil
 }
 
-func (collector *hwCollector) collectPsuInfo(ctx context.Context, redisClient redis.Client) error {
-	const psuKeyPattern string = "PSU_INFO|PSU*"
-
-	psuKeys, err := redisClient.KeysFromDb(ctx, "STATE_DB", psuKeyPattern)
-	if err != nil {
-		return err
-	}
-
+func (collector *hwCollector) collectPsuInfo(metrics *[]prometheus.Metric, psuKeys []string, psuData map[string]map[string]string) error {
 	for _, psuKey := range psuKeys {
-		available_status := 0.0
-		operational_status := 0.0
-		// key is "PSU_INFO|PSU 1" up to 202305, "PSU_INFO|PSU1" from 202511
-		psuId := strings.TrimSpace(strings.TrimPrefix(strings.Split(psuKey, "|")[1], "PSU"))
+		availableStatus := 0.0
+		operationalStatus := 0.0
 
-		data, err := redisClient.HgetAllFromDb(ctx, "STATE_DB", psuKey)
-		if err != nil {
-			return err
+		parts := strings.SplitN(psuKey, "|", 2)
+		if len(parts) != 2 {
+			continue
 		}
 
+		// key is "PSU_INFO|PSU 1" up to 202305, "PSU_INFO|PSU1" from 202511
+		psuId := strings.TrimSpace(strings.TrimPrefix(parts[1], "PSU"))
+
+		data := psuData[psuKey]
 		serial := data["serial"]
 		modelName := data["name"]
 		model := data["model"]
 
-		collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+		*metrics = append(*metrics, prometheus.MustNewConstMetric(
 			collector.hwPsuInfo, prometheus.GaugeValue, 1, psuId, serial, modelName, model,
 		))
 
 		if strings.ToLower(data["status"]) == "true" {
-			operational_status = 1.0
+			operationalStatus = 1.0
 		}
-		collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
-			collector.hwPsuOperationalStatus, prometheus.GaugeValue, operational_status, psuId,
+		*metrics = append(*metrics, prometheus.MustNewConstMetric(
+			collector.hwPsuOperationalStatus, prometheus.GaugeValue, operationalStatus, psuId,
 		))
 
 		if strings.ToLower(data["presence"]) == "true" {
-			available_status = 1.0
+			availableStatus = 1.0
 		}
-		collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
-			collector.hwPsuAvailableStatus, prometheus.GaugeValue, available_status, psuId,
+		*metrics = append(*metrics, prometheus.MustNewConstMetric(
+			collector.hwPsuAvailableStatus, prometheus.GaugeValue, availableStatus, psuId,
 		))
 
 		// voltage, amperage and temperature metrics are appended only if values can be parsed
-		inVolts, err := parseFloat(data["input_voltage"])
-		if err == nil {
-			collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+		if inVolts, err := parseFloat(data["input_voltage"]); err == nil {
+			*metrics = append(*metrics, prometheus.MustNewConstMetric(
 				collector.hwPsuInputVoltageVolts, prometheus.GaugeValue, inVolts, psuId,
 			))
 		}
 
-		inAmperes, err := parseFloat(data["input_current"])
-		if err == nil {
-			collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+		if inAmperes, err := parseFloat(data["input_current"]); err == nil {
+			*metrics = append(*metrics, prometheus.MustNewConstMetric(
 				collector.hwPsuInputCurrentAmperes, prometheus.GaugeValue, inAmperes, psuId,
 			))
 		}
 
-		outVolts, err := parseFloat(data["voltage"])
-		if err == nil {
-			collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+		if outVolts, err := parseFloat(data["voltage"]); err == nil {
+			*metrics = append(*metrics, prometheus.MustNewConstMetric(
 				collector.hwPsuOutputVoltageVolts, prometheus.GaugeValue, outVolts, psuId,
 			))
 		}
 
-		outAmperes, err := parseFloat(data["current"])
-		if err == nil {
-			collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+		if outAmperes, err := parseFloat(data["current"]); err == nil {
+			*metrics = append(*metrics, prometheus.MustNewConstMetric(
 				collector.hwPsuOutputCurrentAmperes, prometheus.GaugeValue, outAmperes, psuId,
 			))
 		}
 
-		temp, err := parseFloat(data["temp"])
-		if err == nil {
-			collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+		if temp, err := parseFloat(data["temp"]); err == nil {
+			*metrics = append(*metrics, prometheus.MustNewConstMetric(
 				collector.hwPsuTemperatureCelsius, prometheus.GaugeValue, temp, psuId,
 			))
 		}
@@ -244,32 +219,26 @@ func (collector *hwCollector) collectPsuInfo(ctx context.Context, redisClient re
 	return nil
 }
 
-func (collector *hwCollector) collectFanInfo(ctx context.Context, redisClient redis.Client) error {
-	const fanKeyPattern string = "FAN_INFO|*"
-	fanRegex := regexp.MustCompile(`(?i)FAN_INFO\|(PSU\d+|Fantray\d+)(\s|\-)(.+)`)
-
-	fanKeys, err := redisClient.KeysFromDb(ctx, "STATE_DB", fanKeyPattern)
-	if err != nil {
-		return err
-	}
-
+func (collector *hwCollector) collectFanInfo(metrics *[]prometheus.Metric, fanKeys []string, fanData map[string]map[string]string) error {
 	for _, fanKey := range fanKeys {
 		// initialize default values
-		available_status := 0.0
-		operational_status := 0.0
+		availableStatus := 0.0
+		operationalStatus := 0.0
 		fanSlot := "0"
-		fanName := strings.Split(fanKey, "|")[1]
+
+		parts := strings.SplitN(fanKey, "|", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		fanName := parts[1]
 
 		// try to parse fan slot and name from redis key
-		if fanRegex.MatchString(fanKey) {
-			fanSlot = fanRegex.FindStringSubmatch(fanKey)[1]
-			fanName = fanRegex.FindStringSubmatch(fanKey)[3]
+		if fanKeyRegex.MatchString(fanKey) {
+			fanSlot = fanKeyRegex.FindStringSubmatch(fanKey)[1]
+			fanName = fanKeyRegex.FindStringSubmatch(fanKey)[3]
 		}
 
-		data, err := redisClient.HgetAllFromDb(ctx, "STATE_DB", fanKey)
-		if err != nil {
-			return err
-		}
+		data := fanData[fanKey]
 
 		// try to find fan slot name from data
 		if value, ok := data["drawer_name"]; ok {
@@ -279,22 +248,21 @@ func (collector *hwCollector) collectFanInfo(ctx context.Context, redisClient re
 		}
 
 		if strings.ToLower(data["status"]) == "true" {
-			operational_status = 1.0
+			operationalStatus = 1.0
 		}
-		collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
-			collector.hwFanOperationalStatus, prometheus.GaugeValue, operational_status, fanName, fanSlot,
+		*metrics = append(*metrics, prometheus.MustNewConstMetric(
+			collector.hwFanOperationalStatus, prometheus.GaugeValue, operationalStatus, fanName, fanSlot,
 		))
 
 		if strings.ToLower(data["presence"]) == "true" {
-			available_status = 1.0
+			availableStatus = 1.0
 		}
-		collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
-			collector.hwFanAvailableStatus, prometheus.GaugeValue, available_status, fanName, fanSlot,
+		*metrics = append(*metrics, prometheus.MustNewConstMetric(
+			collector.hwFanAvailableStatus, prometheus.GaugeValue, availableStatus, fanName, fanSlot,
 		))
 
-		fanRpm, err := parseFloat(data["speed"])
-		if err == nil {
-			collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+		if fanRpm, err := parseFloat(data["speed"]); err == nil {
+			*metrics = append(*metrics, prometheus.MustNewConstMetric(
 				collector.hwFanRpm, prometheus.GaugeValue, fanRpm, fanName, fanSlot,
 			))
 		}
@@ -303,28 +271,17 @@ func (collector *hwCollector) collectFanInfo(ctx context.Context, redisClient re
 	return nil
 }
 
-func (collector *hwCollector) collectChassisInfo(ctx context.Context, redisClient redis.Client) error {
-	const chassisKeyPattern string = "CHASSIS_INFO|*"
-
-	chasisKeys, err := redisClient.KeysFromDb(ctx, "STATE_DB", chassisKeyPattern)
-	if err != nil {
-		return err
-	}
-
-	for _, chassisKey := range chasisKeys {
-		chassisId := strings.Split(chassisKey, "|")[1]
-
-		data, err := redisClient.HgetAllFromDb(ctx, "STATE_DB", chassisKey)
-		if err != nil {
-			return err
+func (collector *hwCollector) collectChassisInfo(metrics *[]prometheus.Metric, chassisKeys []string, chassisData map[string]map[string]string) error {
+	for _, chassisKey := range chassisKeys {
+		parts := strings.SplitN(chassisKey, "|", 2)
+		if len(parts) != 2 {
+			continue
 		}
 
-		psuNum := data["psu_num"]
-		serial := data["serial"]
-		model := data["model"]
+		data := chassisData[chassisKey]
 
-		collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
-			collector.hwChassisInfo, prometheus.GaugeValue, 1, chassisId, psuNum, serial, model,
+		*metrics = append(*metrics, prometheus.MustNewConstMetric(
+			collector.hwChassisInfo, prometheus.GaugeValue, 1, parts[1], data["psu_num"], data["serial"], data["model"],
 		))
 	}
 

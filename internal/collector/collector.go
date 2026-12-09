@@ -36,7 +36,15 @@ func registerCollectorFlags() map[string]*bool {
 }
 
 func Register(reg prometheus.Registerer, logger log.Logger) error {
+	_, err := RegisterCollectors(reg, logger)
+	return err
+}
+
+// RegisterCollectors registers the enabled collectors and returns them so
+// callers can wrap the registry in a gather cache.
+func RegisterCollectors(reg prometheus.Registerer, logger log.Logger) ([]prometheus.Collector, error) {
 	enabled := 0
+	registered := make([]prometheus.Collector, 0, len(collectorNames))
 
 	for _, name := range collectorNames {
 		if !*collectorState[name] {
@@ -44,10 +52,12 @@ func Register(reg prometheus.Registerer, logger log.Logger) error {
 			continue
 		}
 
-		if err := reg.Register(factories[name](logger)); err != nil {
-			return fmt.Errorf("failed to register %s collector: %w", name, err)
+		collector := factories[name](logger)
+		if err := reg.Register(collector); err != nil {
+			return nil, fmt.Errorf("failed to register %s collector: %w", name, err)
 		}
 
+		registered = append(registered, collector)
 		level.Debug(logger).Log("msg", "Collector enabled", "collector", name)
 		enabled++
 	}
@@ -56,5 +66,5 @@ func Register(reg prometheus.Registerer, logger log.Logger) error {
 		level.Warn(logger).Log("msg", "All collectors are disabled, no sonic metrics will be exposed")
 	}
 
-	return nil
+	return registered, nil
 }

@@ -4,13 +4,10 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-kit/log"
-	"github.com/go-kit/log/level"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/vinted/sonic-exporter/pkg/redis"
 )
 
 type crmCollector struct {
@@ -20,10 +17,7 @@ type crmCollector struct {
 	crmAclResourceUsed      *prometheus.Desc
 	scrapeDuration          *prometheus.Desc
 	scrapeCollectorSuccess  *prometheus.Desc
-	cachedMetrics           []prometheus.Metric
-	lastScrapeTime          time.Time
-	logger                  log.Logger
-	mu                      sync.Mutex
+	scraper                 *scraper
 }
 
 func NewCrmCollector(logger log.Logger) *crmCollector {
@@ -32,7 +26,7 @@ func NewCrmCollector(logger log.Logger) *crmCollector {
 		subsystem = "crm"
 	)
 
-	return &crmCollector{
+	collector := &crmCollector{
 		crmResourceAvailable: prometheus.NewDesc(prometheus.BuildFQName(namespace, subsystem, "resource_available"),
 			"Maximum available value for a resource", []string{"resource"}, nil),
 		crmResourceUsed: prometheus.NewDesc(prometheus.BuildFQName(namespace, subsystem, "resource_used"),
@@ -45,8 +39,11 @@ func NewCrmCollector(logger log.Logger) *crmCollector {
 			"Time it took for prometheus to scrape sonic crm metrics", nil, nil),
 		scrapeCollectorSuccess: prometheus.NewDesc(prometheus.BuildFQName(namespace, subsystem, "collector_success"),
 			"Whether crm collector succeeded", nil, nil),
-		logger: logger,
 	}
+
+	collector.scraper = newScraper(subsystem, logger, collector.scrapeDuration, collector.scrapeCollectorSuccess, collector.scrapeMetrics)
+
+	return collector
 }
 
 func (collector *crmCollector) Describe(ch chan<- *prometheus.Desc) {
@@ -58,78 +55,46 @@ func (collector *crmCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- collector.scrapeCollectorSuccess
 }
 
-func (collector *crmCollector) Collect(ch chan<- prometheus.Metric) {
-	const cacheDuration = 15 * time.Second
-
-	scrapeSuccess := 1.0
-
-	var ctx = context.Background()
-
-	collector.mu.Lock()
-	defer collector.mu.Unlock()
-
-	if time.Since(collector.lastScrapeTime) < cacheDuration {
-		// Return cached metrics without making redis calls
-		level.Info(collector.logger).Log("msg", "Returning crm metrics from cache")
-
-		for _, metric := range collector.cachedMetrics {
-			ch <- metric
-		}
-		return
-	}
-
-	err := collector.scrapeMetrics(ctx)
-	if err != nil {
-		scrapeSuccess = 0
-		level.Error(collector.logger).Log("err", err)
-	}
-	collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
-		collector.scrapeCollectorSuccess, prometheus.GaugeValue, scrapeSuccess,
-	))
-
-	for _, cachedMetric := range collector.cachedMetrics {
-		ch <- cachedMetric
-	}
+// cacheState lets the gather cache reuse work while this collector's cache is
+// still valid.
+func (collector *crmCollector) cacheState() (uint64, time.Time) {
+	return collector.scraper.cacheState()
 }
 
-func (collector *crmCollector) scrapeMetrics(ctx context.Context) error {
-	level.Info(collector.logger).Log("msg", "Starting crm metric scrape")
-	scrapeTime := time.Now()
+func (collector *crmCollector) Collect(ch chan<- prometheus.Metric) {
+	collector.scraper.Collect(ch)
+}
 
-	redisClient, err := redis.NewClient()
-	if err != nil {
-		return fmt.Errorf("redis client initialization failed: %w", err)
-	}
-
-	defer redisClient.Close()
-
-	// Reset metrics
-	collector.cachedMetrics = []prometheus.Metric{}
-
+func (collector *crmCollector) scrapeMetrics(ctx context.Context, redisClient redisReader) ([]prometheus.Metric, error) {
 	crmStats, err := redisClient.HgetAllFromDb(ctx, "COUNTERS_DB", "CRM:STATS")
 	if err != nil {
-		return fmt.Errorf("redis read failed: %w", err)
+		return nil, fmt.Errorf("redis read failed: %w", err)
 	}
 
-	err = collector.collectCrmStatsCounters(ctx, crmStats)
+	crmAclKeys, err := redisClient.ScanKeysFromDb(ctx, "COUNTERS_DB", "CRM:ACL_STATS:*")
 	if err != nil {
-		return fmt.Errorf("crm stats collection failed: %w", err)
+		return nil, fmt.Errorf("crm acl key scan failed: %w", err)
 	}
 
-	err = collector.collectCrmAclStats(ctx, redisClient)
+	crmAclStats, err := redisClient.HgetAllManyFromDb(ctx, "COUNTERS_DB", crmAclKeys)
 	if err != nil {
-		return fmt.Errorf("crm acl stats collection failed: %w", err)
+		return nil, fmt.Errorf("crm acl stats collection failed: %w", err)
 	}
 
-	level.Info(collector.logger).Log("msg", "Ending crm metric scrape")
-	collector.lastScrapeTime = time.Now()
-	collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
-		collector.scrapeDuration, prometheus.GaugeValue, time.Since(scrapeTime).Seconds(),
-	))
-	return nil
+	metrics := make([]prometheus.Metric, 0, len(crmStats)+len(crmAclKeys)*4)
+
+	if err := collector.collectCrmStatsCounters(&metrics, crmStats); err != nil {
+		return nil, fmt.Errorf("crm stats collection failed: %w", err)
+	}
+
+	if err := collector.collectCrmAclStats(&metrics, crmAclKeys, crmAclStats); err != nil {
+		return nil, fmt.Errorf("crm acl stats collection failed: %w", err)
+	}
+
+	return metrics, nil
 }
 
-func (collector *crmCollector) collectCrmStatsCounters(ctx context.Context, crmStats map[string]string) error {
+func (collector *crmCollector) collectCrmStatsCounters(metrics *[]prometheus.Metric, crmStats map[string]string) error {
 	for stat, value := range crmStats {
 		parsedValue, err := parseFloat(value)
 		if err != nil {
@@ -138,14 +103,14 @@ func (collector *crmCollector) collectCrmStatsCounters(ctx context.Context, crmS
 
 		if strings.HasSuffix(stat, "available") {
 			label := strings.TrimSuffix(strings.TrimPrefix(stat, "crm_stats_"), "_available")
-			collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+			*metrics = append(*metrics, prometheus.MustNewConstMetric(
 				collector.crmResourceAvailable, prometheus.GaugeValue, parsedValue, label,
 			))
 		}
 
 		if strings.HasSuffix(stat, "used") {
 			label := strings.TrimSuffix(strings.TrimPrefix(stat, "crm_stats_"), "_used")
-			collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+			*metrics = append(*metrics, prometheus.MustNewConstMetric(
 				collector.crmResourceUsed, prometheus.GaugeValue, parsedValue, label,
 			))
 		}
@@ -154,19 +119,15 @@ func (collector *crmCollector) collectCrmStatsCounters(ctx context.Context, crmS
 	return nil
 }
 
-func (collector *crmCollector) collectCrmAclStats(ctx context.Context, redisClient redis.Client) error {
-	crmAclKeys, err := redisClient.KeysFromDb(ctx, "COUNTERS_DB", "CRM:ACL_STATS:*")
-	if err != nil {
-		return fmt.Errorf("redis read failed: %w", err)
-	}
-
+func (collector *crmCollector) collectCrmAclStats(metrics *[]prometheus.Metric, crmAclKeys []string, crmAclStats map[string]map[string]string) error {
 	for _, key := range crmAclKeys {
-		aclTarget := strings.ToLower(strings.Join(strings.Split(key, ":")[2:], "_"))
-		aclGroupStats, err := redisClient.HgetAllFromDb(ctx, "COUNTERS_DB", key)
-		if err != nil {
-			return fmt.Errorf("redis read failed: %w", err)
+		parts := strings.Split(key, ":")
+		if len(parts) < 3 {
+			continue
 		}
-		for stat, value := range aclGroupStats {
+		aclTarget := strings.ToLower(strings.Join(parts[2:], "_"))
+
+		for stat, value := range crmAclStats[key] {
 			parsedValue, err := parseFloat(value)
 			if err != nil {
 				return fmt.Errorf("value parse failed: %w", err)
@@ -174,18 +135,19 @@ func (collector *crmCollector) collectCrmAclStats(ctx context.Context, redisClie
 
 			if strings.HasSuffix(stat, "available") {
 				label := strings.TrimSuffix(strings.TrimPrefix(stat, "crm_stats_"), "_available")
-				collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+				*metrics = append(*metrics, prometheus.MustNewConstMetric(
 					collector.crmAclResourceAvailable, prometheus.GaugeValue, parsedValue, aclTarget, label,
 				))
 			}
 
 			if strings.HasSuffix(stat, "used") {
 				label := strings.TrimSuffix(strings.TrimPrefix(stat, "crm_stats_"), "_used")
-				collector.cachedMetrics = append(collector.cachedMetrics, prometheus.MustNewConstMetric(
+				*metrics = append(*metrics, prometheus.MustNewConstMetric(
 					collector.crmAclResourceUsed, prometheus.GaugeValue, parsedValue, aclTarget, label,
 				))
 			}
 		}
 	}
+
 	return nil
 }
