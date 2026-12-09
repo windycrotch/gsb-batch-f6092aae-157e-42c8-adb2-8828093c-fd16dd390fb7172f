@@ -1,16 +1,15 @@
 package template
 
 import "github.com/Tarow/dockdns/internal/config"
-import "time"
-import "github.com/Tarow/dockdns/templates/components"
 import "fmt"
+import "github.com/Tarow/dockdns/templates/components"
 
-templ Navbar(dnsCfg config.DNS, lastUpdate time.Time) {
+templ Navbar(dnsCfg config.DNS, view SyncView) {
 	<nav class="bg-white border-gray-200 dark:bg-gray-900">
 		<div class="max-w-screen-xl flex flex-wrap items-center justify-between mx-auto p-4">
 			<a href="https://github.com/Tarow/dockdns" target="_blank" class="flex items-center space-x-3 rtl:space-x-reverse">
 				<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="stroke-white w-6 h-6">
-					<path stroke-linecap="round" stroke-linejoin="round" d="M12 21a9.004 9.004 0 0 0 8.716-6.747M12 21a9.004 9.004 0 0 1-8.716-6.747M12 21c2.485 0 4.5-4.03 4.5-9S14.485 3 12 3m0 18c-2.485 0-4.5-4.03-4.5-9S9.515 3 12 3m0 0a8.997 8.997 0 0 1 7.843 4.582M12 3a8.997 8.997 0 0 0-7.843 4.582m15.686 0A11.953 11.953 0 0 1 12 10.5c-2.998 0-5.74-1.1-7.843-2.918m15.686 0A8.959 8.959 0 0 1 21 12c0 .778-.099 1.533-.284 2.253m0 0A17.919 17.919 0 0 1 12 16.5c-3.162 0-6.133-.815-8.716-2.247m0 0A9.015 9.015 0 0 1 3 12c0-1.605.42-3.113 1.157-4.418"></path>
+					<path stroke-linecap="round" stroke-linejoin="round" d="M12 21a9.004 9.004 0 0 0 8.716-6.747M12 21a9.004 9.004 0 0 1-8.716-6.747M12 21c2.485 0 4.5-4.03 4.5-9S14.485 3 12 3m0 18c-2.485 0-4.5-4.03-4.5-9S9.515 3 12 3m0 0a8.997 8.997 0 0 1 7.843 4.582M12 3a8.997 8.997 0 0 0-7.843 4.582m15.686 0A11.953 11.953 0 0 1 21 12c0 .778-.099 1.533-.284 2.253m0 0A17.919 17.919 0 0 1 12 16.5c-3.162 0-6.133-.815-8.716-2.247m0 0A9.015 9.015 0 0 1 3 12c0-1.605.42-3.113 1.157-4.418"></path>
 				</svg>
 				<span class="self-center text-2xl font-semibold whitespace-nowrap dark:text-white">DockDNS</span>
 			</a>
@@ -38,7 +37,7 @@ templ Navbar(dnsCfg config.DNS, lastUpdate time.Time) {
 					<dd class="text-gray-500 dark:text-gray-400">Purge Unknown</dd>
 				</div>
 				<div class="flex flex-col items-center justify-center">
-					<dt>{ lastUpdate.Format("2006-01-02 15:04:05") }</dt>
+					<dt id="navbar-last-update">{ view.FormatFinished() }</dt>
 					<dd class="text-gray-500 dark:text-gray-400">Last Update</dd>
 				</div>
 			</dl>
@@ -58,11 +57,77 @@ templ BoolIcon(b bool) {
 	}
 }
 
-templ Index(dnsConfig config.DNS, domains config.Domains, lastUpdate time.Time) {
+// SyncStatusPanel renders the latest sync round's state, completion time and
+// success/failure counts. The static ids are the contract used by
+// static/status.js and by acceptance checks; the panel is re-rendered
+// server-side on every page load with the current Handler status.
+templ SyncStatusPanel(view SyncView) {
+	<div id="sync-status-panel" data-running={ fmt.Sprintf("%t", view.Running) } data-state={ view.State } class="mx-auto my-4 max-w-screen-xl px-4">
+		<div class="flex flex-wrap items-center gap-4 rounded-lg border border-gray-200 bg-white p-4 shadow-sm dark:border-gray-700 dark:bg-gray-800">
+			<div id="sync-badge" class="inline-flex items-center gap-2 rounded-full px-3 py-1 text-sm font-semibold">
+				if view.Running {
+					<span class="inline-block h-2.5 w-2.5 animate-pulse rounded-full bg-blue-500"></span>
+					<span class="text-blue-600 dark:text-blue-400">同步进行中…</span>
+				} else if !view.HasFinish {
+					<span class="inline-block h-2.5 w-2.5 rounded-full bg-gray-400"></span>
+					<span class="text-gray-500 dark:text-gray-400">等待首次同步</span>
+				} else if view.State == "partial" {
+					<span class="inline-block h-2.5 w-2.5 rounded-full bg-amber-500"></span>
+					<span class="text-amber-600 dark:text-amber-400">部分失败（下一轮自动重试）</span>
+				} else if view.State == "failed" {
+					<span class="inline-block h-2.5 w-2.5 rounded-full bg-red-500"></span>
+					<span class="text-red-600 dark:text-red-400">同步失败</span>
+				} else if view.State == "interrupted" {
+					<span class="inline-block h-2.5 w-2.5 rounded-full bg-amber-500"></span>
+					<span class="text-amber-600 dark:text-amber-400">同步已中断</span>
+				} else {
+					<span class="inline-block h-2.5 w-2.5 rounded-full bg-green-500"></span>
+					<span class="text-green-600 dark:text-green-400">同步完成</span>
+				}
+			</div>
+			<dl class="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
+				<div class="flex items-center gap-2">
+					<dt class="text-gray-500 dark:text-gray-400">最近完成时间</dt>
+					<dd id="sync-finished-at" class="font-medium text-gray-900 dark:text-white">{ view.FormatFinished() }</dd>
+				</div>
+				<div class="flex items-center gap-2">
+					<dt class="text-gray-500 dark:text-gray-400">成功记录</dt>
+					<dd id="sync-success-count" class="font-semibold text-green-600 dark:text-green-400">{ fmt.Sprintf("%d", view.Succeeded) }</dd>
+				</div>
+				<div class="flex items-center gap-2">
+					<dt class="text-gray-500 dark:text-gray-400">失败记录</dt>
+					<dd id="sync-failed-count" class="font-semibold text-red-600 dark:text-red-400">{ fmt.Sprintf("%d", view.Failed) }</dd>
+				</div>
+				<div class="flex items-center gap-2">
+					<dt class="text-gray-500 dark:text-gray-400">记录总数</dt>
+					<dd id="sync-total-count" class="font-medium text-gray-900 dark:text-white">{ fmt.Sprintf("%d", view.Total) }</dd>
+				</div>
+				<div class="flex items-center gap-2">
+					<dt class="text-gray-500 dark:text-gray-400">新建/更新</dt>
+					<dd class="font-medium text-gray-900 dark:text-white">
+						<span id="sync-created-count">{ fmt.Sprintf("%d", view.Created) }</span>
+						<span class="text-gray-400">/</span>
+						<span id="sync-updated-count">{ fmt.Sprintf("%d", view.Updated) }</span>
+					</dd>
+				</div>
+				<div class="flex items-center gap-2">
+					<dt class="text-gray-500 dark:text-gray-400">清理</dt>
+					<dd id="sync-purged-count" class="font-medium text-gray-900 dark:text-white">{ fmt.Sprintf("%d", view.Purged + view.SwitchDeleted) }</dd>
+				</div>
+				<div class="flex items-center gap-2">
+					<dt class="text-gray-500 dark:text-gray-400">轮次</dt>
+					<dd id="sync-round" class="font-medium text-gray-900 dark:text-white">{ fmt.Sprintf("%d", view.Round) }</dd>
+				</div>
+			</dl>
+		</div>
+	</div>
+}
+
+templ Index(dnsConfig config.DNS, domains config.Domains, view SyncView) {
 	@Base() {
-		<div hx-get="/" hx-swap="outerHTML" hx-target="#content" hx-trigger="every 30s"></div>
 		<div class="container mx-auto">
-			@Navbar(dnsConfig, lastUpdate)
+			@Navbar(dnsConfig, view)
+			@SyncStatusPanel(view)
 			<div class="mx-auto">
 				@component.DomainList(domains)
 			</div>

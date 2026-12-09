@@ -3,7 +3,9 @@ package cloudflare
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"slices"
+	"time"
 
 	"github.com/Tarow/dockdns/internal/constants"
 	"github.com/Tarow/dockdns/internal/dns"
@@ -19,16 +21,28 @@ type cloudflareProvider struct {
 	service  *cfDns.RecordService
 }
 
+// apiHTTPClient bounds every Cloudflare call so a stalled request cannot pin
+// a sync round (and therefore the termination shutdown) indefinitely.
+var apiHTTPClient = &http.Client{Timeout: 20 * time.Second}
+
 func New(apiToken, zoneID string) (cloudflareProvider, error) {
 	return cloudflareProvider{
 		apiToken: apiToken,
 		zoneID:   zoneID,
-		service:  cfDns.NewRecordService(option.WithEnvironmentProduction(), option.WithAPIToken(apiToken)),
+		service: cfDns.NewRecordService(
+			option.WithEnvironmentProduction(),
+			option.WithAPIToken(apiToken),
+			option.WithHTTPClient(apiHTTPClient),
+		),
 	}, nil
 }
 
 func FetchZoneID(apiToken string, domain string) (string, error) {
-	service := zones.NewZoneService(option.WithEnvironmentProduction(), option.WithAPIToken(apiToken))
+	service := zones.NewZoneService(
+		option.WithEnvironmentProduction(),
+		option.WithAPIToken(apiToken),
+		option.WithHTTPClient(apiHTTPClient),
+	)
 	zones := service.ListAutoPaging(context.Background(), zones.ZoneListParams{
 		Name: cloudflare.F(domain),
 	})
@@ -39,6 +53,9 @@ func FetchZoneID(apiToken string, domain string) (string, error) {
 		if zones.Current().Name == domain {
 			return zones.Current().ID, nil
 		}
+	}
+	if err := zones.Err(); err != nil {
+		return "", err
 	}
 	return "", fmt.Errorf("no zone found for domain %s", domain)
 }
@@ -77,6 +94,9 @@ func (cfp cloudflareProvider) list(recordType string) ([]dns.Record, error) {
 		}
 		allRecords = append(allRecords, records.Current())
 	}
+	if err := records.Err(); err != nil {
+		return nil, err
+	}
 
 	return mapRecords(allRecords), nil
 }
@@ -89,11 +109,14 @@ func (cfp cloudflareProvider) Get(domain, recordType string) (dns.Record, error)
 			Exact: cloudflare.F(domain),
 		}),
 	})
-	if records.Err() != nil {
-		return dns.Record{}, records.Err()
-	}
 	if !records.Next() {
+		if err := records.Err(); err != nil {
+			return dns.Record{}, err
+		}
 		return dns.Record{}, nil
+	}
+	if err := records.Err(); err != nil {
+		return dns.Record{}, err
 	}
 	return mapRecord(records.Current()), nil
 }

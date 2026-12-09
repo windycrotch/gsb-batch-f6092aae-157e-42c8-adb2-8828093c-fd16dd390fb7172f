@@ -15,9 +15,13 @@ import (
 )
 
 func (h Handler) filterDockerLabels() ([]config.DomainRecord, error) {
+	return h.filterDockerLabelsContext(context.Background())
+}
+
+func (h Handler) filterDockerLabelsContext(ctx context.Context) ([]config.DomainRecord, error) {
 	filterArgs := client.Filters{}
 	filterArgs.Add("label", constants.DockdnsNameLabel)
-	result, err := h.dockerCli.ContainerList(context.Background(), client.ContainerListOptions{
+	result, err := h.dockerCli.ContainerList(ctx, client.ContainerListOptions{
 		Filters: filterArgs,
 	})
 	if err != nil {

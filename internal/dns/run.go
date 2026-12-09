@@ -1,6 +1,7 @@
 package dns
 
 import (
+	"context"
 	"log/slog"
 	"strings"
 	"time"
@@ -15,8 +16,15 @@ type Handler struct {
 	DnsCfg        config.DNS
 	staticDomains config.Domains
 	dockerCli     *client.Client
+
+	// LatestDomains and LastUpdate are kept as exported fields for backward
+	// compatibility with existing callers/tests. They are updated under
+	// handlerState.mu at the end of every round; the Web API reads the
+	// mutex-protected snapshots via SnapshotLatestDomains/Status.
 	LatestDomains config.Domains
 	LastUpdate    time.Time
+
+	state *handlerState
 }
 
 type Provider interface {
@@ -44,10 +52,17 @@ func NewHandler(providers map[string]Provider, dnsDefaultCfg config.DNS,
 		DnsCfg:        dnsDefaultCfg,
 		staticDomains: staticDomains,
 		dockerCli:     dockerCli,
+		state: &handlerState{
+			status:  SyncStatus{State: StateIdle},
+			pending: map[string]FailureInfo{},
+		},
 	}
 }
 
-func (h *Handler) Run() error {
+// collectDomains assembles the round's desired domain set from static config
+// and Docker labels, de-duplicates it, fills public IPs and default TTLs.
+// Docker/IP failures are degraded to warnings (static entries still sync).
+func (h *Handler) collectDomains(ctx context.Context) ([]config.DomainRecord, error) {
 	slog.Debug("starting dns update job")
 
 	// Copy the static domains to avoid modifying the original config entries
@@ -57,37 +72,58 @@ func (h *Handler) Run() error {
 	slog.Debug("static config", "domains", staticDomains)
 
 	var dockerDomains []config.DomainRecord
-	var err error
 	if h.dockerCli != nil {
-		dockerDomains, err = h.filterDockerLabels()
-	}
-	if err != nil {
-		slog.Error("could not fetch domains from docker labels, ignoring label configuration", "error", err)
-	} else {
-		slog.Debug("dynamic docker config", "domains", dockerDomains)
+		labelDomains, err := h.filterDockerLabelsContext(ctx)
+		if err != nil {
+			slog.Error("could not fetch domains from docker labels, ignoring label configuration", "error", err)
+		} else {
+			dockerDomains = labelDomains
+			slog.Debug("dynamic docker config", "domains", dockerDomains)
+		}
 	}
 
 	allDomains := removeDuplicates(staticDomains, dockerDomains)
+	for i := range allDomains {
+		allDomains[i].Name = normalizeName(allDomains[i].Name)
+	}
 	slog.Debug("removed duplicates", "deduped", allDomains)
 
 	if len(allDomains) > 0 {
-		var publicIp4, publicIp6 string
-		var err error
+		// Only discover the public address when at least one non-CNAME domain
+		// actually leaves its address empty. Domains with explicit A/AAAA
+		// content (and local mock providers in tests/benchmarks) must not pay
+		// a network round-trip per sync round.
+		needsIP4 := false
+		needsIP6 := false
+		for _, domain := range allDomains {
+			if strings.TrimSpace(domain.CName) != "" {
+				continue
+			}
+			if h.DnsCfg.EnableIP4 && strings.TrimSpace(domain.IP4) == "" {
+				needsIP4 = true
+			}
+			if h.DnsCfg.EnableIP6 && strings.TrimSpace(domain.IP6) == "" {
+				needsIP6 = true
+			}
+		}
 
-		if h.DnsCfg.EnableIP4 {
-			publicIp4, err = ip.GetPublicIP4Address()
+		var publicIp4, publicIp6 string
+		if needsIP4 {
+			addr, err := ip.GetPublicIP4AddressContext(ctx)
 			if err != nil {
 				slog.Warn("could not fetch public IPv4 address, only static entries will be set", "error", err)
 			} else {
+				publicIp4 = addr
 				slog.Debug("got public IPv4 address", "ip", publicIp4)
 			}
 		}
 
-		if h.DnsCfg.EnableIP6 {
-			publicIp6, err = ip.GetPublicIP6Address()
+		if needsIP6 {
+			addr, err := ip.GetPublicIP6AddressContext(ctx)
 			if err != nil {
 				slog.Warn("could not fetch public IPv6 address, only static entries will be set", "error", err)
 			} else {
+				publicIp6 = addr
 				slog.Debug("got public IPv6 address", "ip", publicIp6)
 			}
 		}
@@ -101,24 +137,7 @@ func (h *Handler) Run() error {
 		slog.Info("Found no records to update")
 	}
 
-	for zone, provider := range h.Providers {
-		domains := filterDomains(allDomains, zone)
-
-		slog.Debug("starting update", "zone", zone, "domains", domains)
-		h.updateRecords(provider, domains)
-		slog.Debug("finished update", "zone", zone, "domains", domains)
-
-		if h.DnsCfg.PurgeUnknown {
-			slog.Debug("starting purge of unknown domains", "zone", zone, "domains", domains)
-			h.purgeUnknownRecords(provider, domains)
-			slog.Debug("finished purge of unknown domains", "zone", zone, "domains", domains)
-		}
-	}
-	h.LastUpdate = time.Now()
-	h.LatestDomains = allDomains
-
-	slog.Debug("finished dns update job")
-	return nil
+	return allDomains, nil
 }
 
 func (h Handler) setIPs(domains []config.DomainRecord, publicIp4, publicIp6 string) {

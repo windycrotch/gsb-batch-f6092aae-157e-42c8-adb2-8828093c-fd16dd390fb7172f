@@ -7,17 +7,26 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"time"
 )
 
 func GetPublicIP4Address() (string, error) {
-	return getPublicAddress(true)
+	return GetPublicIP4AddressContext(context.Background())
 }
 
 func GetPublicIP6Address() (string, error) {
-	return getPublicAddress(false)
+	return GetPublicIP6AddressContext(context.Background())
 }
 
-func getPublicAddress(ip4 bool) (string, error) {
+func GetPublicIP4AddressContext(ctx context.Context) (string, error) {
+	return getPublicAddress(ctx, true)
+}
+
+func GetPublicIP6AddressContext(ctx context.Context) (string, error) {
+	return getPublicAddress(ctx, false)
+}
+
+func getPublicAddress(ctx context.Context, ip4 bool) (string, error) {
 	var proto string
 	if ip4 {
 		proto = "tcp4"
@@ -26,13 +35,20 @@ func getPublicAddress(ip4 bool) (string, error) {
 	}
 
 	client := &http.Client{
+		Timeout: 10 * time.Second,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, proto, addr)
+				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, proto, addr)
 			},
 		},
 	}
-	resp, err := client.Get("https://www.cloudflare.com/cdn-cgi/trace")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
+	if err != nil {
+		return "", err
+	}
+
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}

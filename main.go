@@ -28,6 +28,12 @@ var dryRun bool
 //go:embed static/*
 var staticAssets embed.FS
 
+// shutdownWaitBudget is the maximum time the process waits for an in-flight
+// sync to stop after a termination signal. The sync engine cancels
+// cooperatively through the shared context and logs its completed statistics
+// as soon as the round aborts.
+const shutdownWaitBudget = 5 * time.Second
+
 func main() {
 	flag.StringVar(&configPath, "config", "config.yaml", "Path to the configuration file")
 	flag.BoolVar(&dryRun, "dry-run", false, "Enable dry run mode (no changes will be made)")
@@ -73,11 +79,16 @@ func main() {
 	}
 
 	dnsHandler := dns.NewHandler(providers, appCfg.DNS, appCfg.Domains, dockerCli)
-	//run function
+
+	// Root context canceled on termination signals; every scheduled round
+	// receives it so an in-progress sync stops within the shutdown budget.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// run function: one convergent round with statistics logging inside the
+	// engine; the closure stays compatible with the scheduler's task type.
 	run := func() {
-		if err := dnsHandler.Run(); err != nil {
-			slog.Error("DNS update failed with error", "error", err)
-		}
+		dnsHandler.RunContext(ctx)
 	}
 
 	// If interval is less than 0, we will only run once, otherwise we will run in continuous mode
@@ -92,7 +103,6 @@ func main() {
 	signal.Notify(signalCh, os.Interrupt, syscall.SIGTERM)
 
 	wg := sync.WaitGroup{}
-	ctx, cancel := context.WithCancel(context.Background())
 
 	scheduler := schedule.NewScheduler(run)
 	dockerEventTrigger := schedule.NewDockerEventTrigger(dockerCli)
@@ -109,17 +119,19 @@ func main() {
 			time.Duration(appCfg.MaxDebounceTime)*time.Second,
 			true)
 
-		slog.Info("Received termination signal. Exiting DNS updater...")
+		slog.Info("DNS scheduler stopped")
 	})
+
+	apiHandler := api.NewHandler(&dnsHandler)
+	mux := http.NewServeMux()
+	mux.Handle("/static/", http.FileServer(http.FS(staticAssets)))
+	mux.HandleFunc("GET /api/status", apiHandler.GetStatus)
+	mux.HandleFunc("POST /api/sync", apiHandler.PostSync)
+	mux.HandleFunc("/", apiHandler.GetIndex)
 
 	var server *http.Server
 	if appCfg.WebUI {
 		slog.Info("WebUI enabled, starting server ...")
-		// Run the API server
-		apiHandler := api.NewHandler(&dnsHandler)
-		mux := http.NewServeMux()
-		mux.Handle("/static/", http.FileServer(http.FS(staticAssets)))
-		mux.HandleFunc("/", apiHandler.GetIndex)
 		server = &http.Server{
 			Addr:    ":8080",
 			Handler: mux,
@@ -131,22 +143,56 @@ func main() {
 				slog.Info("Received shutdown signal, shutting down API server ...")
 			}
 		})
+	} else {
+		// Still serve the status API on the same mux is not possible without a
+		// listener; the handler remains available to in-process callers/tests.
+		slog.Info("WebUI disabled; status API is available in-process only")
 	}
 
 	// wait for kill signal
 	<-signalCh
 	slog.Info("Received shutdown signal, shutting down goroutines")
 
-	// stop goroutines
+	// Stop the sync/scheduler first so the in-flight round observes
+	// cancellation and emits its completed statistics.
 	cancel()
-	if appCfg.WebUI {
-		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 5*time.Second)
+
+	if appCfg.WebUI && server != nil {
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownWaitBudget)
 		defer cancelShutdown()
 		if err := server.Shutdown(shutdownCtx); err != nil {
 			slog.Warn("failed to shutdown server", "error", err)
 		}
 	}
-	wg.Wait()
+
+	// Bound the wait for the scheduler/updater goroutine. The cooperative
+	// round should return immediately after cancel(); the deadline is the
+	// hard guarantee for the 5-second termination requirement.
+	waitDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(shutdownWaitBudget):
+		slog.Warn("shutdown budget elapsed while waiting for goroutines; proceeding to exit")
+	}
+
+	if report := dnsHandler.LastReport(); report != nil {
+		slog.Info("final sync statistics before exit",
+			"round", report.Round,
+			"state", report.State,
+			"interrupted", report.Interrupted,
+			"succeeded", report.Succeeded,
+			"failed", report.Failed,
+			"created", report.Created,
+			"updated", report.Updated,
+			"purged", report.Purged,
+			"durationMs", report.Duration.Milliseconds(),
+		)
+	}
+
 	slog.Info("Stopped all goroutines, bye")
 }
 
