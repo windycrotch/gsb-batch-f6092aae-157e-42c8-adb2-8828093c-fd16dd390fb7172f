@@ -1,7 +1,9 @@
 package server
 
 import (
+	"context"
 	"net/http"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/fiber/v2/middleware/filesystem"
@@ -34,9 +36,21 @@ func (t *TrokWeb) Start() {
 		Browse:     true,
 	}))
 
-	log.Panic().Err(t.app.Listen(t.addr)).Msg("unable to start trok webserver")
+	// The web UI is auxiliary to the tunnel data plane. A bind failure (for
+	// example the port is already taken by a leftover process) must not crash
+	// the whole server; the tunnel listeners remain fully functional.
+	if err := t.app.Listen(t.addr); err != nil {
+		log.Error().Err(err).Str("addr", t.addr).Msg("unable to start trok web UI (tunnel server unaffected)")
+	}
 }
 
 func (t *TrokWeb) Stop() {
-	t.app.Shutdown()
+	if t.app == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if err := t.app.ShutdownWithContext(ctx); err != nil {
+		log.Debug().Err(err).Msg("web server shutdown returned error")
+	}
 }
