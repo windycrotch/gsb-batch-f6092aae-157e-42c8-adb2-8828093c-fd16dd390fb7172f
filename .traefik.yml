@@ -11,5 +11,10 @@ testData:
   cookiekey: "97zh8jwic74b5jcxc09nnxroewfzvn3p"
   cookiesecure: false
   cookiehttponly: false
+  idletimeout: "15m"
+  absolutetimeout: "12h"
+  authheader: "X-Trauth-Auth"
+  watchinterval: "5s"
+  draintimeout: "5s"
   users: |
     admin:$2y$05$zX1mXagtitAaqafQ774WHu.KhF8EngAxSXuIv.NxzXkioQEQUw5HG

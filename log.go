@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"time"
 )
 
 func NewLogger() *log.Logger {
@@ -17,4 +18,9 @@ func NewLogger() *log.Logger {
 // debugLog is a helper to print logs for debugging purposes
 func debugLog(m string) {
 	os.Stdout.WriteString(fmt.Sprintf(" --> [trauth debug] %s", m))
+}
+
+// timeNow is the production clock; tests replace Trauth.now with a fake clock.
+func timeNow() time.Time {
+	return time.Now()
 }

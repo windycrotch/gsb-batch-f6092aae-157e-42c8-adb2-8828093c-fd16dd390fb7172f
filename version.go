@@ -1,3 +1,3 @@
 package trauth
 
-const version = `1.6.5`
+const version = `1.7.0`

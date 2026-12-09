@@ -4,9 +4,8 @@ import (
 	"crypto/x509"
 	"fmt"
 	"net"
-	"os"
 	"regexp"
-	"strings"
+	"time"
 
 	"github.com/gorilla/securecookie"
 	"github.com/gorilla/sessions"
@@ -34,9 +33,39 @@ type Config struct {
 	CookieKey      string `yaml:"cookiekey"`
 	Realm          string `yaml:"realm"`
 
+	// Session lifetime controls.
+	//
+	// IdleTimeout is the maximum amount of time a session may stay unused.
+	// Every accepted request slides the idle window, but never the absolute
+	// deadline. AbsoluteTimeout is the hard maximum lifetime of a session
+	// regardless of activity. Both accept Go duration strings (e.g. "15m",
+	// "1h30m"). A value of "0" disables the respective limit.
+	IdleTimeout     string `yaml:"idletimeout"`
+	AbsoluteTimeout string `yaml:"absolutetimeout"`
+
+	// AuthHeader is the name of the response header that carries the
+	// decision marker so operators can distinguish a rule bypass from a
+	// session based allow.
+	AuthHeader string `yaml:"authheader"`
+
+	// WatchInterval controls how often credential sources (UsersFile,
+	// CAPath) are polled for runtime replacement. "0" disables polling;
+	// reloads can still be triggered explicitly via Trauth.Reload.
+	WatchInterval string `yaml:"watchinterval"`
+
+	// DrainTimeout is the maximum time Shutdown waits for in-flight
+	// requests to finish before giving up. The wait itself never panics.
+	DrainTimeout string `yaml:"draintimeout"`
+
 	// Cert authentication information
 	CAPath   string `yaml:"capath"`
 	CertPool *x509.CertPool
+
+	// parsed duration values, populated by Validate
+	idleTimeout     time.Duration
+	absoluteTimeout time.Duration
+	watchInterval   time.Duration
+	drainTimeout    time.Duration
 
 	htpasswd    *htpasswd.File
 	cookieStore *sessions.CookieStore
@@ -45,32 +74,93 @@ type Config struct {
 // CreateConfig creates the default plugin configuration.
 func CreateConfig() *Config {
 	return &Config{
-		CookieName:     `trauth`,
-		CookiePath:     `/`,
-		CookieSecure:   false,
-		CookieHttpOnly: false,
-		Realm:          `Restricted`,
+		CookieName:      `trauth`,
+		CookiePath:      `/`,
+		CookieSecure:    false,
+		CookieHttpOnly:  false,
+		Realm:           `Restricted`,
+		IdleTimeout:     "1h",
+		AbsoluteTimeout: "24h",
+		AuthHeader:      defaultAuthHeader,
+		WatchInterval:   "5s",
+		DrainTimeout:    "5s",
 	}
+}
+
+// parseDuration parses a configuration duration. An empty string yields the
+// supplied default. The literal "0" disables the feature (zero duration).
+func parseDuration(name, raw string, def time.Duration) (time.Duration, error) {
+	if raw == "" {
+		return def, nil
+	}
+
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse %s duration %q: %w", name, raw, err)
+	}
+
+	if d < 0 {
+		return 0, fmt.Errorf("%s duration must be zero or positive, got %q", name, raw)
+	}
+
+	return d, nil
+}
+
+// cookieMaxAge returns the Max-Age (in seconds) used for newly issued session
+// cookies. It tracks the absolute deadline when one is configured, otherwise
+// the idle window, otherwise a browser scoped session cookie.
+func (c *Config) cookieMaxAge() int {
+	if c.absoluteTimeout > 0 {
+		return int(c.absoluteTimeout / time.Second)
+	}
+
+	if c.idleTimeout > 0 {
+		return int(c.idleTimeout / time.Second)
+	}
+
+	return 0
 }
 
 // Validate parses configuration information.
 //
-// This function does a few things:
-//  1. Prepare the session store
-//  2. Prepare user credentials / certificates for auth.
+// This function prepares the static parts of the configuration:
+//  1. Session lifetime and operational durations
+//  2. The session cookie store
+//  3. Regular expressions / IP networks used by the rules engine
 //
-// There are two types of credentials you case set. Certificates
-// or credentials in htpasswd format.
+// Credential sources (htpasswd data, CA certificates) are loaded by
+// buildState, which is also reused by hot reloads.
 //
-// For htpasswd, if Users is set a buffered reader is
-// configured to parse that information. If UsersFile is set,
-// a file read is configured.
+// For htpasswd, if Users is set a buffered reader is configured to parse
+// that information. If UsersFile is set, a file read is configured.
 //
 // It is an error to set both.
 func (c *Config) Validate() error {
 
 	if c.Domain == "" {
 		return fmt.Errorf("a cookie domain has not been configured")
+	}
+
+	// apply defaults for optional values
+	if c.AuthHeader == "" {
+		c.AuthHeader = defaultAuthHeader
+	}
+
+	var err error
+	if c.idleTimeout, err = parseDuration("idletimeout", c.IdleTimeout, defaultIdleTimeout); err != nil {
+		return err
+	}
+
+	if c.absoluteTimeout, err = parseDuration("absolutetimeout", c.AbsoluteTimeout, defaultAbsoluteTimeout); err != nil {
+		return err
+	}
+
+	if c.watchInterval, err = parseDuration("watchinterval", c.WatchInterval, defaultWatchInterval); err != nil {
+		return err
+	}
+
+	if c.drainTimeout, err = parseDuration("draintimeout", c.DrainTimeout, defaultDrainTimeout); err != nil {
+		return err
 	}
 
 	// cookiestore setup
@@ -82,9 +172,17 @@ func (c *Config) Validate() error {
 	c.cookieStore.Options = &sessions.Options{
 		Domain:   c.Domain,
 		Path:     c.CookiePath,
-		MaxAge:   ((60 * 60) * 24) * 365, // ((h) d) y
+		MaxAge:   c.cookieMaxAge(),
 		HttpOnly: c.CookieHttpOnly,
 		Secure:   c.CookieSecure,
+	}
+
+	// we enforce session expiry ourselves using the timestamps embedded in
+	// the session value, so disable the codec's own age check.
+	for _, codec := range c.cookieStore.Codecs {
+		if sc, ok := codec.(*securecookie.SecureCookie); ok {
+			sc.MaxAge(0)
+		}
 	}
 
 	// process rules by compiling the provided regular expressions
@@ -113,45 +211,9 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	// ca cert reading
-	if c.CAPath != "" {
-		cert, err := os.ReadFile(c.CAPath)
-		if err != nil {
-			return fmt.Errorf("failed to read ca_cert with error: %s", err)
-		}
-
-		c.CertPool = x509.NewCertPool()
-		if ok := c.CertPool.AppendCertsFromPEM(cert); !ok {
-			return fmt.Errorf("failed adding %s to certpool", c.CAPath)
-		}
-	}
-
 	// htpasswd setup
 	if c.Users != "" && c.UsersFile != "" {
 		return fmt.Errorf("both users and usersfile are set for '%s'", c.Domain)
-	}
-
-	if c.Users != "" {
-		credentials, err := htpasswd.NewFromReader(
-			strings.NewReader(c.Users), htpasswd.DefaultSystems, nil)
-		if err != nil {
-			return fmt.Errorf("failed to parse users configuration for '%s' with error: %s", c.Domain, err)
-		}
-
-		c.htpasswd = credentials
-
-		return nil
-	}
-
-	// process a usersfile
-	if c.UsersFile != "" {
-		credentials, err := htpasswd.New(c.UsersFile, htpasswd.DefaultSystems, nil)
-		if err != nil {
-			return fmt.Errorf("failed to parse users configuration for domain '%s' with error: %s",
-				c.Domain, err)
-		}
-
-		c.htpasswd = credentials
 	}
 
 	return nil

@@ -50,8 +50,8 @@ services:
       traefik.http.middlewares.local-sso.plugin.trauth.users: admin:$$2y$$05$$fVvJElbTaB/Cw9FevNc2keGo6sMRhY2e55..U.6zOsca3rQuuAU1e
       # skip authentication for this service matching the domain and the /test/* or /another-test/* paths
       "traefik.http.middlewares.local-sso.plugin.trauth.rules[0].domain": whoami-1.dev.local
-      "traefik.http.middlewares.local-sso.plugin.trauth.rules[0].excludes[0].exclude": ^/test/.*$
-      "traefik.http.middlewares.local-sso.plugin.trauth.rules[0].excludes[1].exclude": ^/another-test/.*$
+      "traefik.http.middlewares.local-sso.plugin.trauth.rules[0].excludes[0].path": ^/test/.*$
+      "traefik.http.middlewares.local-sso.plugin.trauth.rules[0].excludes[1].path": ^/another-test/.*$
 
   whoami-2:
     image: traefik/whoami
