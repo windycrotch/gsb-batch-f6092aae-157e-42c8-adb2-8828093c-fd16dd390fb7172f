@@ -1,6 +1,7 @@
 package search
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"game-server-selector/internal/models"
@@ -86,7 +87,11 @@ func (s *searchService) MatchSearch(req models.SearchRequest, data models.Server
 	if !ok {
 		return false, fmt.Errorf("cannot apply match operator to non-string field: %s", req.Field)
 	}
-	return strings.Contains(strings.ToLower(strVal), strings.ToLower(req.Query.Value.(string))), nil
+	pattern, ok := req.Query.Value.(string)
+	if !ok {
+		return false, fmt.Errorf("match operator requires a string value for field: %s", req.Field)
+	}
+	return strings.Contains(strings.ToLower(strVal), strings.ToLower(pattern)), nil
 }
 
 func (s *searchService) InSearch(req models.SearchRequest, data models.Server) (bool, error) {
@@ -188,11 +193,30 @@ func getFieldValue(data models.Server, field string) (interface{}, error) {
 }
 
 func castToInt(data interface{}) (int, error) {
-	myType := reflect.TypeOf(data)
-	if k := myType.Kind(); k == reflect.Int {
-		return data.(int), nil
-	} else if k == reflect.Float64 {
-		return int(data.(float64)), nil
+	switch value := data.(type) {
+	case int:
+		return value, nil
+	case int8:
+		return int(value), nil
+	case int16:
+		return int(value), nil
+	case int32:
+		return int(value), nil
+	case int64:
+		return int(value), nil
+	case float32:
+		return int(value), nil
+	case float64:
+		return int(value), nil
+	case json.Number:
+		n, err := value.Int64()
+		if err != nil {
+			return 0, errors.New("invalid type")
+		}
+		return int(n), nil
+	case nil:
+		return 0, errors.New("invalid type: nil")
+	default:
+		return 0, errors.New("invalid type")
 	}
-	return 0, errors.New("invalid type")
 }

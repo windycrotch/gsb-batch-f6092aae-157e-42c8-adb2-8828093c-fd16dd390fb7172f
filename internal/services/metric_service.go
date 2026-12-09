@@ -1,6 +1,7 @@
 package services
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -53,9 +54,21 @@ func NewMetricService() MetricService {
 }
 
 func (s *metricService) Register() {
-	prometheus.MustRegister(s.requestDuration)
-	prometheus.MustRegister(s.requestTotal)
-	prometheus.MustRegister(s.serverCount)
+	register := func(collector prometheus.Collector) {
+		if err := prometheus.Register(collector); err != nil {
+			// The package-level metric vectors are shared across instances;
+			// repeated registration (e.g. several test stacks in one binary)
+			// must not crash the process.
+			var alreadyRegistered prometheus.AlreadyRegisteredError
+			if errors.As(err, &alreadyRegistered) {
+				return
+			}
+			panic(err)
+		}
+	}
+	register(s.requestDuration)
+	register(s.requestTotal)
+	register(s.serverCount)
 }
 
 func (s *metricService) Handler() http.Handler {

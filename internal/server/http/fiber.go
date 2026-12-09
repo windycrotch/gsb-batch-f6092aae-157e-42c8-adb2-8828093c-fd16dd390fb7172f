@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"game-server-selector/internal/domain"
 	"game-server-selector/internal/models"
 	"game-server-selector/internal/services"
@@ -12,6 +13,10 @@ import (
 	"github.com/gofiber/fiber/v2/middleware/logger"
 	"github.com/gofiber/fiber/v2/middleware/recover"
 )
+
+// ShutdownBudget is the maximum time granted to in-flight requests to finish
+// after a shutdown signal. The service contract requires exit within 5s.
+const ShutdownBudget = 5 * time.Second
 
 type FiberServer struct {
 	app           *fiber.App
@@ -52,8 +57,16 @@ func (s *FiberServer) Router() error {
 	return nil
 }
 
+// Stop gracefully drains in-flight requests, force-closing connections if the
+// 5s shutdown budget is exceeded.
 func (s *FiberServer) Stop() error {
-	return s.app.Shutdown()
+	return s.app.ShutdownWithTimeout(ShutdownBudget)
+}
+
+// StopWithContext shuts the server down with the caller's deadline, allowing
+// main to enforce the same 5s budget around signal-driven shutdown.
+func (s *FiberServer) StopWithContext(ctx context.Context) error {
+	return s.app.ShutdownWithContext(ctx)
 }
 
 func (s *FiberServer) Start() error {
@@ -89,9 +102,9 @@ func (s *FiberServer) serverCreate(ctx *fiber.Ctx) error {
 	if err := ctx.BodyParser(&serverRequest); err != nil {
 		return fiber.NewError(fiber.StatusBadRequest, err.Error())
 	}
-	errors := validator.ValidateServer(serverRequest)
-	if errors != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(errors)
+	validationErrors := validator.ValidateServer(serverRequest)
+	if validationErrors != nil {
+		return ctx.Status(fiber.StatusBadRequest).JSON(validationErrors)
 
 	}
 	serverData, err := s.serverDomain.CreateServer(serverRequest)
@@ -125,14 +138,21 @@ func (s *FiberServer) serverUpdate(ctx *fiber.Ctx) error {
 	if err := ctx.BodyParser(&serverRequest); err != nil {
 		return fiber.NewError(fiber.StatusBadRequest, err.Error())
 	}
-	errors := validator.ValidateServerUpdate(serverRequest)
-	if errors != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(errors)
+	validationErrors := validator.ValidateServerUpdate(serverRequest)
+	if validationErrors != nil {
+		return ctx.Status(fiber.StatusBadRequest).JSON(validationErrors)
 
 	}
 	server, err := s.serverDomain.UpdateServer(ctx.Params("id"), serverRequest)
 	if err != nil {
-		return fiber.NewError(fiber.StatusBadRequest, err.Error())
+		// Expired or unknown rooms are explicitly rejected: the storage layer
+		// atomically purges an expired room and returns a typed sentinel, so
+		// the update path can never silently recreate a room. The endpoint
+		// keeps its established 400 error convention with a structured body.
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"success": false,
+			"error":   err.Error(),
+		})
 	}
 	return ctx.JSON(fiber.Map{
 		"success": true,

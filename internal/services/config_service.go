@@ -21,9 +21,12 @@ type ConfigService interface {
 type configService struct{}
 
 func NewConfigService() ConfigService {
-	err := godotenv.Load(".env")
-	if err != nil {
-		log.Fatal("Error loading .env file")
+	// The .env file is optional: real environment variables (including those
+	// injected by test harnesses with t.Setenv) and built-in defaults are
+	// always sufficient. godotenv.Load does not override variables already
+	// present in the environment.
+	if err := godotenv.Load(".env"); err != nil {
+		log.Default().Printf("config: no .env file loaded (%v); using environment variables and defaults", err)
 	}
 	return &configService{}
 }
