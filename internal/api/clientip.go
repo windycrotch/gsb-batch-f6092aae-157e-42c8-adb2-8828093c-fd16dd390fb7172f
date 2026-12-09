@@ -13,7 +13,20 @@ import (
 	"github.com/gatecha-org/gatecha/internal/models"
 )
 
-const trustedClientIPContextKey contextKey = "trusted_client_ip"
+const (
+	trustedClientIPContextKey contextKey = "trusted_client_ip"
+	// clientIPTrustContextKey holds a *bool recording whether the visitor
+	// address a backend reported was honoured. A nil (absent) value means the
+	// request presented no verify secret at all, so there was no claim to
+	// judge and the response stays silent; true means the secret matched and
+	// the address is what the limiter and country lookup used; false means a
+	// secret was presented but not honoured (it did not match, or no usable
+	// address accompanied it). That distinction is the point: an operator
+	// watching a busy form answer 429 can tell "the backend still holds a
+	// rotated or revoked secret" (false) from "the visitors really are this
+	// many" (true, or no secret in play), instead of the change being silent.
+	clientIPTrustContextKey contextKey = "client_ip_trust"
+)
 
 // TrustedClientIPMiddleware lets a site backend report the visitor's address
 // on POST /verify. A server-side caller is otherwise seen as itself, so every
@@ -30,7 +43,11 @@ const trustedClientIPContextKey contextKey = "trusted_client_ip"
 // in the logs, rather than refused. Refusing would turn a secret rotation into
 // an outage: every form of the site would fail verification until its backend
 // was updated. Ignoring it costs at most the shared bucket the site had before,
-// and grants nothing, since the address is simply not trusted.
+// and grants nothing, since the address is simply not trusted. What it must
+// not do is stay silent: the request is marked as "secret presented, not
+// honoured", and the response (verification or 429) reports
+// client_ip_trusted:false so the operator can tell a stale backend from
+// genuine volume.
 //
 // The address replaces the connecting one for the per-source rate limit and
 // the country lookup, and nothing else: it is never stored nor logged. A value
@@ -49,7 +66,7 @@ func TrustedClientIPMiddleware(next http.Handler) http.Handler {
 			if key != nil {
 				slog.Warn("verify secret does not match this key, client_ip ignored", "key_id", key.KeyID)
 			}
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, withClientIPTrust(r, false))
 			return
 		}
 
@@ -62,13 +79,30 @@ func TrustedClientIPMiddleware(next http.Handler) http.Handler {
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 
-		if ip := parseClientIP(body); ip != "" {
-			r = r.WithContext(context.WithValue(r.Context(), trustedClientIPContextKey, ip))
-		} else {
+		ip := parseClientIP(body)
+		if ip == "" {
 			slog.Debug("verify secret without a usable client_ip, using the connecting address", "key_id", key.KeyID)
+			next.ServeHTTP(w, withClientIPTrust(r, false))
+			return
 		}
-		next.ServeHTTP(w, r)
+		r = r.WithContext(context.WithValue(r.Context(), trustedClientIPContextKey, ip))
+		next.ServeHTTP(w, withClientIPTrust(r, true))
 	})
+}
+
+// withClientIPTrust marks the request with the verdict on the address a
+// backend reported: true when it was honoured, false when a verify secret was
+// presented but the address could not be (see clientIPTrustContextKey).
+func withClientIPTrust(r *http.Request, trusted bool) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), clientIPTrustContextKey, &trusted))
+}
+
+// clientIPTrust returns the recorded verdict, or nil when no verify secret was
+// presented. Callers only surface it in a response when non-nil, so an ordinary
+// integration that sends no secret sees no new field.
+func clientIPTrust(r *http.Request) *bool {
+	trusted, _ := r.Context().Value(clientIPTrustContextKey).(*bool)
+	return trusted
 }
 
 // parseClientIP returns the canonical form of the body's `client_ip`, or ""

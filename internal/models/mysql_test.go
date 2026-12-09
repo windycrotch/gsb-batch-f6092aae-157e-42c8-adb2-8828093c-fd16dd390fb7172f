@@ -90,6 +90,34 @@ func TestMySQL_InsertIgnore_MarkConsumed(t *testing.T) {
 	}
 }
 
+// TestMySQL_ClaimConsumed_OneWinner pins the atomic redemption semantics to the
+// real MySQL dialect: INSERT IGNORE becomes ON DUPLICATE KEY UPDATE <pk>=<pk>
+// and the winner is told apart by the affected-row count. The integration job
+// runs with the default DSN (clientFoundRows off), where the self-assignment
+// reports 0 for a duplicate; if a future DSN change flips that, this test
+// goes red before duplicate redemptions could ship.
+func TestMySQL_ClaimConsumed_OneWinner(t *testing.T) {
+	db := testutil.SetupTestMySQL(t)
+	key, _ := models.CreateAPIKey(db, "Test", "", 0, 0, "")
+	expiresAt := time.Now().Add(5 * time.Minute)
+
+	won, err := models.ClaimConsumed(db, "mysql-claim", key.ID, expiresAt)
+	if err != nil {
+		t.Fatalf("first ClaimConsumed: %v", err)
+	}
+	if !won {
+		t.Fatal("first claim of a fresh challenge must win on MySQL")
+	}
+
+	won, err = models.ClaimConsumed(db, "mysql-claim", key.ID, expiresAt)
+	if err != nil {
+		t.Fatalf("second ClaimConsumed: %v", err)
+	}
+	if won {
+		t.Error("a duplicate claim must lose on MySQL, not report a win")
+	}
+}
+
 // TestMySQL_ReservedWord_Setting verifies that the "key" column (a reserved word
 // in MySQL) is correctly quoted by GORM's map-form Where clause.
 func TestMySQL_ReservedWord_Setting(t *testing.T) {

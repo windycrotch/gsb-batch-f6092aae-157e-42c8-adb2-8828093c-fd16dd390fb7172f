@@ -37,6 +37,19 @@ type verifyRequest struct {
 type verifyResponse struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
+	// ClientIPTrusted reports whether the visitor address a site backend
+	// reported in `client_ip` was actually honoured for this request. It is
+	// present only when the request presented a verify secret at all: true
+	// when the secret matched and the address is what the rate limiter and
+	// country lookup used; false when a secret was presented but the address
+	// was not trusted (the secret did not match the key — replaced, revoked,
+	// or belonging to another key — or no usable address accompanied it), so
+	// the request was counted against the backend's own address. In that
+	// false case the verification itself still succeeds: the field is a
+	// diagnostic for the operator, not a rejection. Omitted when no secret
+	// was sent, so integrations that never used one see no new field. The
+	// address itself is never echoed, stored or logged.
+	ClientIPTrusted *bool `json:"client_ip_trusted,omitempty"`
 	// HISBotScore is the Monitor-mode interaction score in [0,1], where higher
 	// means more bot-like. Mind the polarity: it is the reverse of reCAPTCHA's
 	// convention, which is why the field is not called "score". It is a pointer
@@ -93,8 +106,13 @@ func (h *VerifyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// respond attaches the Monitor score to every reply from here on, failures
 	// included: a submission can fail the PoW and still be worth scoring, and a
-	// caller enforcing its own threshold wants both cases.
+	// caller enforcing its own threshold wants both cases. The client_ip trust
+	// verdict rides along too, whenever a verify secret was presented — on a
+	// failed verification as much as on a successful one, since a backend
+	// probing after a rotation often sees the failure first.
+	trust := clientIPTrust(r)
 	respond := func(status int, res verifyResponse) {
+		res.ClientIPTrusted = trust
 		if hisOut != nil {
 			res.HISBotScore = &hisOut.Score
 			res.HISBotSuspected = &hisOut.Suspected
@@ -136,27 +154,33 @@ func (h *VerifyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check replay
-	consumed, err := models.IsConsumed(h.DB, payload.Challenge)
+	// Redeem the challenge atomically. The unique index on the challenge is
+	// what decides the winner: ClaimConsumed inserts with a conflicting-insert
+	// ignored and reports whether this call changed a row. A prior IsConsumed
+	// read would leave the window this closes — with 200 requests carrying one
+	// solved payload, every one of them could read "not consumed" and succeed.
+	// Now exactly one insert wins, every other collides and is told
+	// already_used, and verifications_ok is incremented once.
+	//
+	// A database error on the claim is not a success: the challenge's state is
+	// unknown, so the request fails with a 500 rather than reporting a success
+	// that may have been counted besides another one's.
+	expiresAt := time.Now().Add(time.Duration(key.ExpireSeconds) * time.Second)
+	claimed, err := models.ClaimConsumed(h.DB, payload.Challenge, key.ID, expiresAt)
 	if err != nil {
-		slog.Error("failed to check consumed", "error", err, "api_key_id", key.ID)
+		slog.Error("failed to claim challenge", "error", err, "api_key_id", key.ID)
 		respond(http.StatusInternalServerError, verifyResponse{OK: false, Error: "internal error"})
 		return
 	}
-	if consumed {
+	if !claimed {
 		h.recordFail(key.ID, country)
 		respond(http.StatusOK, verifyResponse{OK: false, Error: "already_used"})
 		return
 	}
 
-	// Mark as consumed
-	expiresAt := time.Now().Add(time.Duration(key.ExpireSeconds) * time.Second)
-	if err := models.MarkConsumed(h.DB, payload.Challenge, key.ID, expiresAt); err != nil {
-		slog.Error("failed to mark consumed", "error", err, "api_key_id", key.ID)
-	}
 	// Enforcement, last: the proof of work has passed and the challenge is
-	// consumed, so a rejected attempt cannot be retried with the same solved
-	// payload and better-looking signals. Placed after MarkConsumed for that
+	// claimed, so a rejected attempt cannot be retried with the same solved
+	// payload and better-looking signals. Placed after ClaimConsumed for that
 	// reason, and after every PoW failure branch so `invalid_solution` keeps
 	// precedence: a submission that failed the maths is not reported as a bot.
 	//

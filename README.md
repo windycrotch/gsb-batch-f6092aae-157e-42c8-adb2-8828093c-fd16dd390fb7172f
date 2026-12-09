@@ -157,6 +157,15 @@ resp = requests.post(
   instant outage, but until the backend has the new one the site is back on the
   shared bucket, and a busy form can see `429`s again. Update the backend right
   after regenerating.
+- **The change is visible in the response.** Whenever a verify secret was sent,
+  the reply carries `client_ip_trusted`: `true` when the secret matched and the
+  address was honoured, `false` when a secret was sent but not honoured (the
+  secret no longer matches the key, or no usable address accompanied it). The
+  same field rides on a `429` from the limiter, which is exactly where a stale
+  secret is most likely to be noticed. A probe on `false` tells an operator to
+  update the backend; `true` (or the field's absence, when no secret was sent at
+  all) means the count reflects the visitors themselves. The field is the only
+  thing that ever surfaces — the address itself is never echoed, stored or logged.
 - **The address is used and discarded.** It feeds the rate limiter and the country
   lookup, and is never stored nor logged. A value that is not an IPv4 or IPv6
   address is ignored.
@@ -320,6 +329,14 @@ Four things worth knowing before you switch it on:
 |--------|----------|-------------|
 | `GET` | `/api/v1/challenge` | Generate a PoW challenge |
 | `POST` | `/api/v1/verify` | Verify a solution. With the key's verify secret in `Authorization: Bearer gv_xxx`, honours `client_ip`, see [Passing the visitor's IP](#passing-the-visitors-ip) |
+
+A solved payload is redeemable **exactly once**. However many requests carry
+the same solved payload at the same time, at most one answers `{"ok": true}`;
+every other one answers `{"ok": false, "error": "already_used"}`, and
+`verifications_ok` moves by one, not by the number of requests. A challenge is
+marked used as part of the same atomic step that decides the winner, so a
+request that arrives after — even one carrying a friendlier interaction sample
+— is refused rather than let through.
 
 ### Key statistics (stats token auth via `Authorization: Bearer gs_xxx`)
 

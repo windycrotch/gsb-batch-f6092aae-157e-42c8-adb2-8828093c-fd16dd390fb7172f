@@ -171,6 +171,12 @@ func FailedAuthRateLimitMiddleware(requestsPerMinute int) func(http.Handler) htt
 // When the backend presented the key's verify secret along with `client_ip`,
 // the source is the visitor rather than the backend (see
 // TrustedClientIPMiddleware), so each visitor gets the budget.
+//
+// The 429 body carries the same client_ip_trusted verdict as a verification
+// reply. This is the moment the operator is most likely to be looking: a busy
+// form answering 429 whose backend still holds a rotated secret is throttled
+// against the whole site's address, and the response says so instead of
+// leaving them to guess.
 func SourceAndKeyRateLimitMiddleware(requestsPerMinute int) func(http.Handler) http.Handler {
 	limiter := newIPRateLimiter(requestsPerMinute)
 	return func(next http.Handler) http.Handler {
@@ -180,7 +186,11 @@ func SourceAndKeyRateLimitMiddleware(requestsPerMinute int) func(http.Handler) h
 				bucket += "|" + key.KeyID
 			}
 			if !limiter.allow(bucket) {
-				writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": errRateLimitExceeded})
+				writeJSON(w, http.StatusTooManyRequests, verifyResponse{
+					OK:              false,
+					Error:           errRateLimitExceeded,
+					ClientIPTrusted: clientIPTrust(r),
+				})
 				return
 			}
 			next.ServeHTTP(w, r)
