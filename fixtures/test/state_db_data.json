@@ -1,0 +1,138 @@
+{
+  "id": "STATE_DB",
+  "data": {
+    "PSU_INFO|PSU 1": {
+      "presence": "true",
+      "status": "true",
+      "model": "0V1FD0A00",
+      "serial": "CNLOD00111111A",
+      "revision": "N/A",
+      "temp": "N/A",
+      "temp_threshold": "N/A",
+      "voltage": "12.4",
+      "voltage_min_threshold": "N/A",
+      "voltage_max_threshold": "N/A",
+      "current": "5.0",
+      "power": "60.0",
+      "power_warning_suppress_threshold": "N/A",
+      "power_critical_threshold": "N/A",
+      "power_overload": "false",
+      "is_replaceable": "false",
+      "input_current": "0.3",
+      "input_voltage": "233.2",
+      "max_power": "N/A",
+      "led_status": "N/A"
+    },
+    "PSU_INFO|PSU 2": {
+      "presence": "true",
+      "status": "true",
+      "model": "0V1FD0A00",
+      "serial": "CNLOD00111111B",
+      "revision": "N/A",
+      "temp": "N/A",
+      "temp_threshold": "N/A",
+      "voltage": "12.3",
+      "voltage_min_threshold": "N/A",
+      "voltage_max_threshold": "N/A",
+      "current": "5.0",
+      "power": "60.0",
+      "power_warning_suppress_threshold": "N/A",
+      "power_critical_threshold": "N/A",
+      "power_overload": "false",
+      "is_replaceable": "false",
+      "input_current": "0.3",
+      "input_voltage": "233.1",
+      "max_power": "N/A",
+      "led_status": "N/A"
+    },
+    "FAN_INFO|PSU1 Fan": {
+      "presence": "True",
+      "status": "True",
+      "direction": "intake",
+      "speed": "35",
+      "led_status": "N/A",
+      "drawer_name": "N/A",
+      "model": "N/A",
+      "serial": "N/A",
+      "speed_tolerance": "N/A",
+      "speed_target": "N/A",
+      "is_replaceable": "False"
+    },
+    "FAN_INFO|PSU2 Fan": {
+      "presence": "True",
+      "status": "True",
+      "direction": "intake",
+      "speed": "32",
+      "led_status": "N/A",
+      "drawer_name": "N/A",
+      "model": "N/A",
+      "serial": "N/A",
+      "speed_tolerance": "N/A",
+      "speed_target": "N/A",
+      "is_replaceable": "False"
+    },
+    "FAN_INFO|FanTray3-Fan2": {
+      "presence": "True",
+      "status": "True",
+      "direction": "intake",
+      "speed": "36",
+      "led_status": "N/A",
+      "drawer_name": "FanTray3",
+      "model": "07R5RFA01",
+      "serial": "TH07R5RFCET00331111",
+      "speed_tolerance": "N/A",
+      "speed_target": "N/A",
+      "is_replaceable": "False"
+    },
+    "FAN_INFO|FanTray2-Fan1": {
+      "presence": "True",
+      "status": "True",
+      "direction": "intake",
+      "speed": "38",
+      "led_status": "N/A",
+      "drawer_name": "FanTray2",
+      "model": "07R5RFA01",
+      "serial": "TH07R5RFCET00332222",
+      "speed_tolerance": "N/A",
+      "speed_target": "N/A",
+      "is_replaceable": "False"
+    },
+    "CHASSIS_INFO|chassis 1": {
+      "psu_num": "2",
+      "serial": "123456",
+      "model": "006Y6V"
+    },
+    "TRANSCEIVER_DOM_SENSOR|Ethernet0": {
+      "temperature": "25.639",
+      "voltage": "3.436",
+      "tx1power": "0.612",
+      "rx1power": "0.612",
+      "tx2power": "N/A",
+      "rx2power": "N/A"
+    },
+    "TRANSCEIVER_DOM_SENSOR|Ethernet39": {
+      "temperature": "27.629",
+      "voltage": "3.436",
+      "tx1power": "0.674",
+      "rx1power": "0.610",
+      "tx2power": "N/A",
+      "rx2power": "N/A"
+    },
+    "TRANSCEIVER_DOM_SENSOR|Ethernet72": {
+      "temperature": "26.312",
+      "voltage": "3.436",
+      "tx1power": "0.634",
+      "rx1power": "0.614",
+      "tx2power": "N/A",
+      "rx2power": "N/A"
+    },
+    "TRANSCEIVER_DOM_SENSOR|Ethernet76": {
+      "temperature": "24.932",
+      "voltage": "3.416",
+      "tx1power": "0.623",
+      "rx1power": "0.613",
+      "tx2power": "0.534",
+      "rx2power": "0.566"
+    }
+  }
+}
